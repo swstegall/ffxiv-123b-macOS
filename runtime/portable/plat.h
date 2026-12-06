@@ -93,6 +93,8 @@ int plat_mkdir(const char *path);
 int plat_rmdir(const char *path);
 int plat_unlink(const char *path);
 int plat_rename(const char *from, const char *to);
+/* Counts calls that may add, remove or rename files, for stat caches. */
+uint32_t plat_fs_changes(void);
 
 /* Directory listing: entry names only ("." and ".." excluded). */
 typedef struct PlatDir PlatDir;

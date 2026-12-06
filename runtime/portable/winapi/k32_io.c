@@ -448,17 +448,73 @@ static uint32_t attributes(const PlatStat *st)
 	return a;
 }
 
+/*
+ * The game asks for the attributes of the same data files every frame while
+ * it streams the world in, and each answer costs a trip to the disk. Answers
+ * are kept until anything in the game adds, removes or renames a file.
+ */
+typedef struct StatMemo {
+	uint64_t key; /* 0 when empty */
+	uint32_t gen, attr, err; /* err 0: attr is the answer */
+} StatMemo;
+
+#define STAT_MEMOS 4096
+
+static StatMemo g_stat_memo[STAT_MEMOS];
+static int g_stat_lock;
+
+static uint64_t path_key(const char *s)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+
+	while (*s)
+		h = (h ^ (unsigned char)*s++) * 0x100000001b3ull;
+	return h | 1;
+}
+
+static void stat_lock(void)
+{
+	while (__atomic_exchange_n(&g_stat_lock, 1, __ATOMIC_ACQUIRE))
+		;
+}
+
+static void stat_unlock(void)
+{
+	__atomic_store_n(&g_stat_lock, 0, __ATOMIC_RELEASE);
+}
+
 static void sh_GetFileAttributesA(Guest *g)
 {
 	char host[1400];
 	PlatStat st;
+	uint32_t gen = plat_fs_changes(), attr = 0, err = 0;
+
 	if (!host_of(ARG(0), host, sizeof host))
 		RET(0xFFFFFFFFu, 1);
-	if (!plat_stat(host, &st)) {
-		fail_plat();
+	uint64_t key = path_key(host);
+	StatMemo *m = &g_stat_memo[key % STAT_MEMOS], hit = { 0 };
+
+	stat_lock();
+	if (m->key == key && m->gen == gen)
+		hit = *m;
+	stat_unlock();
+	if (hit.key) {
+		attr = hit.attr;
+		err = hit.err;
+	} else {
+		if (plat_stat(host, &st))
+			attr = attributes(&st);
+		else
+			err = win32_error(plat_error());
+		stat_lock();
+		*m = (StatMemo){ key, gen, attr, err };
+		stat_unlock();
+	}
+	if (err) {
+		gt_set_error(err);
 		RET(0xFFFFFFFFu, 1);
 	}
-	RET(attributes(&st), 1);
+	RET(attr, 1);
 }
 
 static void sh_SetFileAttributesA(Guest *g)

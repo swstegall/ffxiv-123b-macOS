@@ -293,6 +293,18 @@ static void set_error(const char *path)
 	}
 }
 
+static uint32_t g_fs_changes;
+
+static void fs_changed(void)
+{
+	__atomic_add_fetch(&g_fs_changes, 1, __ATOMIC_RELEASE);
+}
+
+uint32_t plat_fs_changes(void)
+{
+	return __atomic_load_n(&g_fs_changes, __ATOMIC_ACQUIRE);
+}
+
 struct PlatFile {
 	int fd;
 };
@@ -305,6 +317,8 @@ PlatFile *plat_file_open(const char *path, int flags)
 	int o = rw | ((flags & PLAT_CREATE) ? O_CREAT : 0) |
 		((flags & PLAT_EXCL) ? O_CREAT | O_EXCL : 0) |
 		((flags & PLAT_TRUNCATE) ? O_TRUNC : 0);
+	if (flags & (PLAT_WRITE | PLAT_CREATE | PLAT_TRUNCATE | PLAT_EXCL))
+		fs_changed();
 	int fd = open(path, o | O_CLOEXEC, 0644);
 	if (fd < 0) {
 		set_error(path);
@@ -409,6 +423,7 @@ int plat_stat(const char *path, PlatStat *st)
 
 int plat_mkdir(const char *path)
 {
+	fs_changed();
 	if (mkdir(path, 0755) == 0)
 		return 1;
 	set_error(path);
@@ -417,6 +432,7 @@ int plat_mkdir(const char *path)
 
 int plat_rmdir(const char *path)
 {
+	fs_changed();
 	if (rmdir(path) == 0)
 		return 1;
 	set_error(path);
@@ -425,6 +441,7 @@ int plat_rmdir(const char *path)
 
 int plat_unlink(const char *path)
 {
+	fs_changed();
 	if (unlink(path) == 0)
 		return 1;
 	set_error(path);
@@ -433,6 +450,7 @@ int plat_unlink(const char *path)
 
 int plat_rename(const char *from, const char *to)
 {
+	fs_changed();
 	if (rename(from, to) == 0)
 		return 1;
 	set_error(from);
