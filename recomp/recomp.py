@@ -625,7 +625,9 @@ def register_liveness(reginfo):
                     if v != live[k]:
                         live[k] = v
                         changed = True
-            v = live[ri['entry']]
+            # A saved register that a tail jump may change is reloaded by
+            # callers. Other paths return the value the caller stored.
+            v = live[ri['entry']] | (mod[e] & ri['preserved'])
         if v != live_in[e]:
             live_in[e] = v
             work |= callers[e]
