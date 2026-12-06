@@ -39,6 +39,14 @@ static const char *const kNoLock[] = {
 	"DecodePointer",
 	/* the guest heap locks itself (gwin.c) */
 	"HeapAlloc", "HeapFree", "HeapReAlloc", "HeapSize",
+	/*
+	 * File opens and lookups wait on the disk, often for 100 ms while the
+	 * world streams in. The handle table, path cache and attribute cache
+	 * lock themselves.
+	 */
+	"CreateFileA", "CreateFileW", "GetFileAttributesA",
+	"GetFileAttributesW", "SetFilePointer", "SetFilePointerEx",
+	"GetFileSize",
 	/* kernel objects: kobj.c locks itself, and lets go of the guest lock only if held */
 	"WaitForSingleObject", "WaitForMultipleObjects", "SetEvent",
 	"ResetEvent", "ReleaseSemaphore", "ReleaseMutex",
