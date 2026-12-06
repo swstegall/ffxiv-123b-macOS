@@ -131,6 +131,69 @@ def copy_dlls(out_dir):
     shutil.copy2(os.path.join(SDL_DIR, 'bin', 'SDL3.dll'), out_dir)
 
 
+def exe_ico(exe):
+    """The exe's own icon as .ico bytes, or None when it has none.
+
+    The RT_GROUP_ICON and RT_ICON resources are put back together, as
+    build_posix.exe_icns does for the Mac.
+    """
+    import struct
+    import pefile
+    pe = pefile.PE(exe, fast_load=True)
+    pe.parse_data_directories(directories=[
+        pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']])
+    if not hasattr(pe, 'DIRECTORY_ENTRY_RESOURCE'):
+        return None
+    types = {t.id: t for t in pe.DIRECTORY_ENTRY_RESOURCE.entries}
+    if 14 not in types or 3 not in types:
+        return None
+
+    def data(tid, name=None):
+        for e in types[tid].directory.entries:
+            if name is None or e.id == name:
+                d = e.directory.entries[0].data.struct
+                return pe.get_data(d.OffsetToData, d.Size)
+        return b''
+    grp = data(14)
+    n = struct.unpack_from('<H', grp, 4)[0]
+    images = [data(3, struct.unpack_from('<H', grp, 6 + 14 * i + 12)[0])
+              for i in range(n)]
+    ico = bytearray(struct.pack('<HHH', 0, 1, n))
+    off = 6 + 16 * n
+    for i in range(n):
+        ico += grp[6 + 14 * i:6 + 14 * i + 8] + struct.pack(
+            '<II', len(images[i]), off)
+        off += len(images[i])
+    for d in images:
+        ico += d
+    return bytes(ico)
+
+
+def app_icon(exe):
+    """Compiles the game's icon into an object to link, as on the Mac.
+
+    Returns [] when the exe has no icon, so the program keeps the default.
+    Only a new icon or resource script runs windres again.
+    """
+    res = os.path.join(ROOT, 'build', 'xiv', 'res')
+    os.makedirs(res, exist_ok=True)
+    ico = exe_ico(exe)
+    if not ico:
+        print('no icon: %s has none' % os.path.basename(exe))
+        return []
+    path = os.path.join(res, 'app.ico')
+    if not os.path.exists(path) or open(path, 'rb').read() != ico:
+        with open(path, 'wb') as f:
+            f.write(ico)
+    rc = os.path.join(ROOT, 'platforms', 'windows', 'xivboot.rc')
+    obj = os.path.join(res, 'xivboot_res.o')
+    if (not os.path.exists(obj) or os.path.getmtime(obj) <
+            max(os.path.getmtime(path), os.path.getmtime(rc))):
+        bp.run(['x86_64-w64-mingw32-windres', '-I', res, '-O', 'coff',
+                '-i', rc, '-o', obj])
+    return [obj]
+
+
 def pgo_flags(pgo):
     """Returns the flags and folder for a --pgo build, as on POSIX.
 
@@ -165,14 +228,15 @@ def xivboot(exe, debug=False, opt='-O1', out=None, pgo=None):
     if not out:
         out = 'build/xivboot-dbg.exe' if debug else 'build/xivboot.exe'
     host = PORTABLE + HOST + ['host/xivboot.c']
+    icon = app_icon(exe)
     if debug:
         objs = bp.compile_stale(gen, 'build/xiv-dbg/gen',
                                 gen_flags=[opt, '-g', '-gcodeview', CPU,
                                            '-w'])
         objs += bp.compile_stale(host, 'build/xiv-dbg/obj', sdl_cflags())
         bp.run(['clang', '-o', out, '-g', '-fuse-ld=lld',
-                '-Wl,--pdb=', '-Wl,--stack,8388608'] + objs + sdl_libs
-               + GFX_LIBS + SYS_LIBS)
+                '-Wl,--pdb=', '-Wl,--stack,8388608'] + objs + icon
+               + sdl_libs + GFX_LIBS + SYS_LIBS)
     else:
         pflags, pdir = pgo_flags(pgo)
         objs = bp.compile_stale(gen, pdir + '/gen',
@@ -182,7 +246,7 @@ def xivboot(exe, debug=False, opt='-O1', out=None, pgo=None):
         bp.run_lto(['clang', '-o', out, '-flto=thin', '-O3', CPU, '-g',
                     '-Wl,--pdb='] + pflags
                    + link_flags(pdir + '/lto-cache')
-                   + objs + sdl_libs + GFX_LIBS + SYS_LIBS,
+                   + objs + icon + sdl_libs + GFX_LIBS + SYS_LIBS,
                    pdir + '/lto-cache', len(gen))
     copy_dlls(os.path.join(ROOT, 'build'))
     print('built', out)

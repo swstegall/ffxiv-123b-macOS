@@ -1,0 +1,7 @@
+/*
+ * The program's icon: ffxivgame.exe's own, which tools/build_windows.py
+ * copies out of the player's game files at build time. Explorer shows the
+ * first icon in the file. SDL loads ID 1 for the window
+ * (xivboot_windows.c).
+ */
+1 ICON "app.ico"
