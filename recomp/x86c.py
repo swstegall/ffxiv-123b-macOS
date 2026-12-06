@@ -244,6 +244,10 @@ class FunctionTranslator:
 
     # bit per 32-bit register, in Guest's order
     REGBIT = {'eax': 1, 'ecx': 2, 'edx': 4, 'ebx': 8, 'esp': 16, 'ebp': 32, 'esi': 64, 'edi': 128}
+    REGBIT.update(('xmm%d' % i, 0x100 << i) for i in range(8))
+    # SSE writes that set the whole register. Others (movss xmm, xmm; addss;
+    # cvtsi2ss) keep its upper part, so they read it too.
+    XMM_WHOLE = ('movaps', 'movups', 'movapd', 'movupd', 'movdqa', 'movdqu', 'movq', 'movd')
     SUBREG = {'al': 'eax', 'ah': 'eax', 'ax': 'eax', 'cl': 'ecx', 'ch': 'ecx', 'cx': 'ecx', 'dl': 'edx', 'dh': 'edx',
               'dx': 'edx', 'bl': 'ebx', 'bh': 'ebx', 'bx': 'ebx', 'sp': 'esp', 'bp': 'ebp', 'si': 'esi', 'di': 'edi'}
     ABI_CLOBBER = 1 | 2 | 4 | 16   # what any callee may change: eax, ecx, edx (and esp)
@@ -283,6 +287,14 @@ class FunctionTranslator:
                 elif n in sub:
                     w |= rb[sub[n]]
                     r |= rb[sub[n]]  # a partial write keeps the rest of the register
+            if w & 0xFF00:
+                ops = i.operands
+                if (mn in ('xorps', 'xorpd', 'pxor') and len(ops) == 2 and ops[0].type == ops[1].type == X.X86_OP_REG
+                        and ops[0].reg == ops[1].reg):
+                    r &= ~(w & 0xFF00)  # zeroing: no use of the old value
+                elif not (mn in self.XMM_WHOLE or
+                          (mn in ('movss', 'movsd') and len(ops) == 2 and ops[1].type == X.X86_OP_MEM)):
+                    r |= w & 0xFF00
             if self.ctx.hooks.get(i.address):
                 unsafe = True
             nxt = i.address + i.size

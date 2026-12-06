@@ -528,9 +528,10 @@ def image_constants(prog, image_path):
 
 
 REG_NAMES = ('eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi')
-REG_ALL = 0xFF
+REG_ALL = 0xFFFF  # the eight registers, then xmm0-7 from bit 8
 REG_ESP = 16
-ABI_CLOBBER = 1 | 2 | 4 | REG_ESP  # what any callee may change (MSVC: eax, ecx, edx)
+REG_XMM = 0xFF00
+ABI_CLOBBER = 1 | 2 | 4 | REG_ESP | REG_XMM  # what any callee may change (MSVC: eax, ecx, edx, xmm)
 ABI_READ = 1 | 2 | 4 | REG_ESP     # what an unknown callee may take
 
 
@@ -841,29 +842,45 @@ def main():
     print('flags across calls: %d functions return flags, %d read them on entry, %d indirect calls with '
           'flags live after' % (len(flags_out), len(flags_in), indirect_live), file=sys.stderr)
     to_re = re.compile(r'REGS_STORE_TO_([0-9a-f]{8});')
+    bisect = os.environ.get('RECOMP_FLAGS_BISECT')  # the skipped stores decided at run time (XIV_FLAGCUT)
+
+    def store_for(t):
+        if t in flags_in:
+            return 'REGS_STORE;'
+        return 'REGS_STORE_CUT(0x%08x);' % t if bisect else 'REGS_STORE_NOFLAGS;'
 
     def to_store(mm):
-        return 'REGS_STORE;' if int(mm.group(1), 16) in flags_in else 'REGS_STORE_NOFLAGS;'
-    bisect = os.environ.get('RECOMP_FLAGS_BISECT')  # the skipped stores decided at run time (XIV_FLAGCUT)
-    if bisect:
-        def to_store(mm):  # noqa: F811
-            t = int(mm.group(1), 16)
-            return 'REGS_STORE;' if t in flags_in else 'REGS_STORE_CUT(0x%08x);' % t
+        return store_for(int(mm.group(1), 16))
     # RECOMP_REGS=1: not yet run in game, so off by default
     regs_mod, regs_in, regs_ret = register_liveness(reginfo) if os.environ.get('RECOMP_REGS') and not bisect else ({}, {}, {})
-    call_re = re.compile(r'REGS_STORE_TO_([0-9a-f]{8});(.*?)REGS_LOAD;')
+    # A call with the XMM registers the caller keeps in locals (x86c.py
+    # xmm_locals) stored before it and reloaded after.
+    call_re = re.compile(r'((?:g->xmm\[[0-7]\] = xl[0-7]; )*)REGS_STORE_TO_([0-9a-f]{8});(.*?)REGS_LOAD;'
+                         r'((?: xl[0-7] = g->xmm\[[0-7]\];)*)')
+    ret_re = re.compile(r'((?:g->xmm\[[0-7]\] = xl[0-7]; )*)REGS_STORE_RET;')
+
+    def xmm_only(text, mask):
+        """text's XMM stores or reloads for the registers in mask."""
+        return re.sub(r'g->xmm\[([0-7])\] = xl\1; | xl([0-7]) = g->xmm\[\2\];',
+                      lambda m: m.group(0) if mask >> (8 + int(m.group(1) or m.group(2))) & 1 else '', text)
 
     def call_regs(mm):
-        t = int(mm.group(1), 16)
+        xs, t, mid, xl = mm.group(1), int(mm.group(2), 16), mm.group(3), mm.group(4)
+        full = xs + store_for(t) + mid + 'REGS_LOAD;' + xl
         if t not in regs_in:
-            return to_store(mm) + mm.group(2) + 'REGS_LOAD;'
-        return regs_store(regs_in[t], t in flags_in) + mm.group(2) + regs_load(regs_mod[t])
+            return full
+        return (xmm_only(xs, regs_in[t]) + regs_store(regs_in[t], t in flags_in) + mid + regs_load(regs_mod[t]) +
+                xmm_only(xl, regs_mod[t]))
     for e in done:
         if e in regs_mod:
             ret = regs_store(regs_ret[e], e in flags_out)
         else:
             ret = 'REGS_STORE;' if e in flags_out else ('REGS_STORE_CUT(0x%08x);' % e if bisect else 'REGS_STORE_NOFLAGS;')
-        done[e] = [to_re.sub(to_store, call_re.sub(call_regs, ln)).replace('REGS_STORE_RET;', ret)
+        keep = regs_ret.get(e, REG_ALL)
+
+        def ret_regs(mm, ret=ret, keep=keep):
+            return xmm_only(mm.group(1), keep) + ret
+        done[e] = [ret_re.sub(ret_regs, to_re.sub(to_store, call_re.sub(call_regs, ln)))
                    if isinstance(ln, str) else ln for ln in done[e]]
 
     os.makedirs(args.out, exist_ok=True)
