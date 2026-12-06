@@ -49,6 +49,15 @@ int g9_format_ok(uint32_t d3dfmt, int use);
 
 G9Tex *g9_tex_create(int type, uint32_t d3dfmt, uint32_t w, uint32_t h,
 		     uint32_t depth, uint32_t levels, int use);
+/*
+ * Multisampling. g9_msaa_ok says whether a format can be a render target
+ * (G9_USE_RT) or depth buffer with that many samples; 0 where a back end
+ * has none. A multisampled 2D surface is never sampled: StretchRect from
+ * it resolves it, and so do present and g9_tex_read.
+ */
+int g9_msaa_ok(uint32_t d3dfmt, int use, uint32_t samples);
+G9Tex *g9_tex_create_ms(uint32_t d3dfmt, uint32_t w, uint32_t h, int use,
+			uint32_t samples);
 void g9_tex_destroy(G9Tex *t);
 /* A box of a level, D3D's layout: pitch bytes per row (per block row for DXT), slice bytes per
  * depth slice. face: cube face 0-5. */

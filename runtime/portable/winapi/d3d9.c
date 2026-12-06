@@ -185,6 +185,7 @@ typedef struct Obj {
 	uint32_t nsubs;
 	uint32_t face, level; /* a texture's surface: where in it */
 	uint32_t lod, autogen;
+	uint32_t samples; /* render targets and depth buffers: 0 or 2-16 */
 	G9Tex *gpu;
 	G9Buf *gbuf;
 	/* the current lock, for the upload at unlock */
@@ -724,11 +725,16 @@ static void IDirect3D9_CheckDeviceFormat(Guest *g)
 	RET(ok ? D3D_OK : D3DERR_NOTAVAILABLE, 7);
 }
 
+/* CheckDeviceMultiSampleType(adapter, type, fmt, windowed, ms, quality*) */
 static void IDirect3D9_CheckDeviceMultiSampleType(Guest *g)
 {
+	uint32_t f = ARG(3), ms = ARG(5);
+	int use = g9_format_ok(f, G9_USE_DEPTH) ? G9_USE_DEPTH : G9_USE_RT;
+	int ok = ms <= 1 || g9_msaa_ok(f, use, ms);
+
 	if (ARG(6))
-		wr32(ARG(6), 1);
-	RET(ARG(5) <= 1 ? D3D_OK : D3DERR_NOTAVAILABLE, 7); /* no MSAA yet */
+		wr32(ARG(6), ok ? 1 : 0);
+	RET(ok ? D3D_OK : D3DERR_NOTAVAILABLE, 7);
 }
 static void IDirect3D9_CheckDepthStencilMatch(Guest *g)
 {
@@ -750,21 +756,23 @@ static void IDirect3D9_GetAdapterMonitor(Guest *g)
 
 static uint32_t new_surface(uint32_t fmt, uint32_t w, uint32_t h,
 			    uint32_t usage, uint32_t pool, uint32_t container);
+static uint32_t new_target(uint32_t fmt, uint32_t w, uint32_t h,
+			   uint32_t usage, uint32_t ms);
 
 static void make_targets(Dev *d)
 {
 	uint32_t w = d->pp[0], h = d->pp[1];
-	uint32_t bb = new_surface(d->pp[2] ? d->pp[2] : FMT_X8R8G8B8, w, h,
-				  USAGE_RENDERTARGET, POOL_DEFAULT, 0);
+	/* D3DPRESENT_PARAMETERS.MultiSampleType: both implicit surfaces */
+	uint32_t bb = new_target(d->pp[2] ? d->pp[2] : FMT_X8R8G8B8, w, h,
+				 USAGE_RENDERTARGET, d->pp[4]);
 	obj(bb)->implicit = 1;
 	d->backbuffer = bb;
 	d->rt[0] = bb;
 	obj_addref(bb);
 	if (d->pp[9]) /* EnableAutoDepthStencil */
 	{
-		uint32_t ds = new_surface(d->pp[10] ? d->pp[10] : FMT_D24S8, w,
-					  h, USAGE_DEPTHSTENCIL, POOL_DEFAULT,
-					  0);
+		uint32_t ds = new_target(d->pp[10] ? d->pp[10] : FMT_D24S8, w,
+					 h, USAGE_DEPTHSTENCIL, d->pp[4]);
 		obj(ds)->implicit = 1;
 		d->autodepth = ds;
 		d->ds = ds;
@@ -1478,18 +1486,55 @@ static void Dev_CreateCubeTexture(Guest *g)
 	RET(D3D_OK, 8);
 }
 
+/*
+ * A render target or depth buffer with D3DMULTISAMPLE_TYPE ms samples (0
+ * and 1 mean one). Without a multisampled one from the back end it is a
+ * plain surface, as if the game had asked for none.
+ */
+static uint32_t new_target(uint32_t fmt, uint32_t w, uint32_t h,
+			   uint32_t usage, uint32_t ms)
+{
+	int use = (usage & USAGE_DEPTHSTENCIL) ? G9_USE_DEPTH : G9_USE_RT;
+	G9Tex *t;
+
+	if (ms < 2)
+		return new_surface(fmt, w, h, usage, POOL_DEFAULT, 0);
+	t = g9_msaa_ok(fmt, use, ms) ?
+		    g9_tex_create_ms(fmt, w ? w : 1, h ? h : 1, use, ms) :
+		    NULL;
+	rt_log("[d3d9] %s %ux%u format %u, %u samples%s\n",
+	       use == G9_USE_DEPTH ? "depth buffer" : "render target", w, h,
+	       fmt, ms, t ? "" : ": not available, one instead");
+	if (!t)
+		return new_surface(fmt, w, h, usage, POOL_DEFAULT, 0);
+	uint32_t p = obj_new(O_SURFACE);
+	Obj *s = obj(p);
+
+	s->format = fmt;
+	s->width = w ? w : 1;
+	s->height = h ? h : 1;
+	s->depth = 1;
+	s->usage = usage;
+	s->pool = POOL_DEFAULT;
+	s->levels = 1;
+	s->size = fmt_pitch(fmt, s->width) * fmt_rows(fmt, s->height);
+	s->samples = ms;
+	s->gpu = t;
+	return p;
+}
+
 /* CreateRenderTarget(w, h, fmt, ms, msq, lockable, IDirect3DSurface9**, shared) */
 static void Dev_CreateRenderTarget(Guest *g)
 {
-	wr32(ARG(7), new_surface(ARG(3), ARG(1), ARG(2), USAGE_RENDERTARGET,
-				 POOL_DEFAULT, 0));
+	wr32(ARG(7), new_target(ARG(3), ARG(1), ARG(2), USAGE_RENDERTARGET,
+				ARG(4)));
 	RET(D3D_OK, 9);
 }
 /* CreateDepthStencilSurface(w, h, fmt, ms, msq, discard, IDirect3DSurface9**, shared) */
 static void Dev_CreateDepthStencilSurface(Guest *g)
 {
-	wr32(ARG(7), new_surface(ARG(3), ARG(1), ARG(2), USAGE_DEPTHSTENCIL,
-				 POOL_DEFAULT, 0));
+	wr32(ARG(7), new_target(ARG(3), ARG(1), ARG(2), USAGE_DEPTHSTENCIL,
+				ARG(4)));
 	RET(D3D_OK, 9);
 }
 /* CreateOffscreenPlainSurface(w, h, fmt, pool, IDirect3DSurface9**, shared) */
@@ -1601,7 +1646,7 @@ static void write_surface_desc(uint32_t p, const Obj *s)
 {
 	wr32(p, s->format), wr32(p + 4, RTYPE_SURFACE), wr32(p + 8, s->usage),
 		wr32(p + 12, s->pool);
-	wr32(p + 16, 0), wr32(p + 20, 0), wr32(p + 24, s->width),
+	wr32(p + 16, s->samples), wr32(p + 20, 0), wr32(p + 24, s->width),
 		wr32(p + 28, s->height);
 }
 

@@ -255,6 +255,20 @@ static Fmt fmt_of(uint32_t f)
 	return r;
 }
 
+/* No multisampling here: d3d9.c then reports none to the game. */
+int g9_msaa_ok(uint32_t d3dfmt, int use, uint32_t samples)
+{
+	(void)d3dfmt, (void)use, (void)samples;
+	return 0;
+}
+
+G9Tex *g9_tex_create_ms(uint32_t d3dfmt, uint32_t w, uint32_t h, int use,
+			uint32_t samples)
+{
+	(void)d3dfmt, (void)w, (void)h, (void)use, (void)samples;
+	return NULL;
+}
+
 int g9_format_ok(uint32_t f, int use)
 {
 	switch (f) {
