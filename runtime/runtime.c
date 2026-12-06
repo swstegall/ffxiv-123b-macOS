@@ -218,6 +218,61 @@ void rt_log(const char *fmt, ...)
 	}
 }
 
+/*
+ * Builds translated with RECOMP_STACK_LEARN=1 call this after every indirect
+ * call: how far esp moved, which says how many arguments the callee popped.
+ * Each new (site, move) pair is appended to the file XIV_STACK_LEARN names.
+ * The translator reads it back (RECOMP_STACK_POPS) for its stack analysis.
+ */
+#define LEARN_SLOTS (1u << 20)
+static uint64_t g_learn_seen[LEARN_SLOTS];
+static int g_learn_lock;
+static FILE *g_learn_file;
+
+void rt_stack_learn(uint32_t site, uint32_t delta)
+{
+	uint64_t key = ((uint64_t)site << 32 | delta) + 1;
+	uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 44);
+
+	for (;; h = (h + 1) & (LEARN_SLOTS - 1)) {
+		uint64_t v =
+			__atomic_load_n(&g_learn_seen[h], __ATOMIC_RELAXED);
+
+		if (v == key)
+			return;
+		if (v)
+			continue;
+		if (__atomic_compare_exchange_n(&g_learn_seen[h], &v, key, 0,
+						__ATOMIC_RELAXED,
+						__ATOMIC_RELAXED))
+			break;
+		if (v == key)
+			return;
+	}
+	while (__atomic_exchange_n(&g_learn_lock, 1, __ATOMIC_ACQUIRE))
+		;
+	if (!g_learn_file) {
+		const char *path = getenv("XIV_STACK_LEARN");
+
+		g_learn_file = fopen(path ? path : "stack-learn.txt", "a");
+	}
+	if (g_learn_file) {
+		fprintf(g_learn_file, "%08x %d\n", site, (int32_t)delta);
+		fflush(g_learn_file);
+	}
+	__atomic_store_n(&g_learn_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* RECOMP_STACK_VERIFY: a stack local read in place of memory must match it. */
+uint32_t rt_stack_check(Guest *g, uint32_t addr, uint32_t local, uint32_t mem)
+{
+	if (local != mem) {
+		rt_log("[recomp] stack local %08x, memory %08x\n", local, mem);
+		rt_fatal(g, addr, "stack local differs from memory (RECOMP_STACK_VERIFY)");
+	}
+	return local;
+}
+
 void rt_fatal(Guest *g, uint32_t addr, const char *what)
 {
 	rt_log("\n[recomp] FATAL at %08x: %s\n", addr, what);

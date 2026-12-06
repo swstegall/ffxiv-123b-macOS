@@ -302,6 +302,8 @@ __declspec(noreturn)
 __attribute__((noreturn))
 #endif
 void rt_fatal(Guest *g, uint32_t addr, const char *what);
+void rt_stack_learn(uint32_t site, uint32_t delta);
+uint32_t rt_stack_check(Guest *g, uint32_t addr, uint32_t local, uint32_t mem);
 void rt_cpuid(Guest *g);
 void rt_rdtsc(Guest *g);
 

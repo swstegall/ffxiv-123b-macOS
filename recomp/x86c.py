@@ -16,6 +16,7 @@ Model (see runtime/guest.h):
 Anything not handled becomes RT_UNIMPL(addr, "text"), which traps at run time; the recompiler
 counts them so coverage can be measured over the whole binary.
 """
+import os
 import re
 
 import capstone
@@ -382,6 +383,710 @@ class FunctionTranslator:
         self.reginfo = {'insns': out, 'entry': idx.get(self.entry, 0), 'preserved': preserved,
                         'own': own & ~preserved, 'unsafe': unsafe or not insns or self.entry not in idx}
 
+    # ------------------------------------------------------------------ stack slots in locals
+
+    # Instructions whose 32-bit memory operand goes through rd() and wr()
+    # only. stack_analysis checks each one's translation before using it.
+    SLOT_OPS = ('mov', 'add', 'sub', 'and', 'or', 'xor', 'cmp', 'test', 'adc', 'sbb', 'inc', 'dec', 'neg', 'not',
+                'imul')
+    SLOT_WR = re.compile(r'wr32\(A, \(uint32_t\)\((.*?)\)\);')
+
+    def stack_analysis(self):
+        """Stack slots kept in C locals (RECOMP_STACK=1).
+
+        The C compiler must reload a guest stack slot after every guest
+        store, as any pointer might point at it. Most hot loads are such
+        slots. In a function that never lets the address of its stack out,
+        no pointer can, so a slot's value can stay in a local:
+          * Each 4-byte slot is named by its offset from esp at entry,
+            reached through esp or through ebp when ebp holds the frame
+            (mov ebp, esp). Every access to it must be a plain 32-bit read
+            or write at a known offset, or it stays in memory.
+          * Stores still go to memory too. A local is used only where it is
+            known to hold the value on every path here. A call, or a store
+            through esp at an unknown offset, forgets them all.
+          * After each call, esp must be where the analysis says. If not,
+            the translation stops with an error instead of reading the
+            wrong slot.
+        Sets self.slots (instruction -> (local, known before it)),
+        self.slot_checks (call -> esp offset after it) and self.slot_names.
+        """
+        self.slots, self.pslots, self.slot_checks, self.slot_names = {}, {}, {}, []
+        self.slot_private = set()
+        insns = self.insns
+        if not os.environ.get('RECOMP_STACK') or not insns or self.entry not in self.addrs:
+            return
+        if any(self.ctx.hooks.get(i.address) for i in insns):
+            return
+        idx, succ = self.cfg()
+        n = len(insns)
+        root = idx[self.entry]
+        flow = self.frame_flow(idx, succ, True)
+        if isinstance(flow, str):
+            self.slot_why = flow
+            return
+        state, after = flow
+        for k, i in enumerate(insns):
+            if state[k] is not None and i.mnemonic.startswith('ret') and state[k][0] not in (None, 0):
+                self.slot_why = 'esp model wrong at %#x' % i.address
+                return
+        # every access to the frame at a known offset: (k, offset, size, ok)
+        access = []
+        pushes = set()
+        unknown_write = set()
+        exposed_write = set()
+        unknown_read = False
+        out = self.frame_out
+        for k, i in enumerate(insns):
+            if state[k] is None:
+                continue
+            d, f = state[k]
+            mn = i.mnemonic.split(' ')[-1]
+            if d is not None:
+                if mn in ('push', 'pop') and self.push_form(i):
+                    access.append((k, d - 4 if mn == 'push' else d, 4, True))
+                    pushes.add(k)
+                elif mn in ('push', 'pushfd', 'pushf', 'call'):
+                    access.append((k, d - 4, 4, False))
+                elif mn in ('pop', 'popfd', 'popf') or mn.startswith('ret'):
+                    access.append((k, d, 4, False))
+            elif mn in ('push', 'pushfd', 'pushf', 'call'):
+                unknown_write.add(k)
+            elif mn in ('pop', 'popfd', 'popf'):
+                unknown_read = True
+            if i.mnemonic == 'lea':
+                continue
+            if out and (mn[:4] in ('movs', 'stos') or mn == 'cmpxchg8b'):
+                exposed_write.add(k)
+            for op in i.operands:
+                if op.type != X.X86_OP_MEM:
+                    continue
+                m = op.mem
+                writes = bool(op.access & capstone.CS_AC_WRITE) or not op.access
+                if m.base == X.X86_REG_ESP:
+                    b = d
+                elif m.base == X.X86_REG_EBP and f is not None:
+                    b = f
+                else:
+                    if out and writes:
+                        exposed_write.add(k)
+                    continue
+                if b is None or m.index not in self.NO_INDEX:
+                    if writes:
+                        unknown_write.add(k)
+                    if op.access & capstone.CS_AC_READ or not op.access:
+                        unknown_read = True
+                    continue
+                disp = m.disp if m.disp < 0x80000000 else m.disp - 0x100000000
+                o = b + disp + (4 if mn == 'pop' and m.base == X.X86_REG_ESP else 0)
+                ok = (mn in self.SLOT_OPS and i.mnemonic == mn and op.size == 4 and o % 4 == 0 and
+                      self.slot_form(i) is not None)
+                access.append((k, o, op.size, ok))
+        bad = set()
+        for k, o, size, ok in access:
+            if not ok:
+                bad.update(range((o - 3) // 4 * 4, o + size, 4))
+        promoted = {}
+        for k, o, size, ok in access:
+            if ok and o not in bad:
+                promoted[k] = o
+        if not promoted:
+            return
+        names = {o: 's_%s%d' % ('m' if o < 0 else '', abs(o)) for o in set(promoted.values())}
+        # slots whose local holds the value before each instruction (must)
+        top = frozenset(names)
+        targets = {t for kk in range(n) for t in succ[kk] if t != kk + 1}
+        # Slots from here up may be reached through an escaped pointer.
+        low = self.frame_low if out else float('inf')
+        known_in = [top] * n
+        known_in[root] = frozenset()
+        reached = {root}
+        work = [root]
+        while work:
+            k = work.pop()
+            v = known_in[k]
+            mn = insns[k].mnemonic.split(' ')[-1]
+            if mn == 'call':
+                keep = self.call_keeps(k, state[k][0], after.get(k), targets)
+                v = frozenset() if keep is None else frozenset(o for o in v if keep <= o and o + 4 <= low)
+            elif k in unknown_write:
+                v = frozenset()
+            elif k in exposed_write:
+                v = frozenset(o for o in v if o + 4 <= low)
+            elif k in promoted:
+                v = v | {promoted[k]}
+            for t in succ[k]:
+                nv = known_in[t] & v if t in reached else v
+                if t not in reached or nv != known_in[t]:
+                    reached.add(t)
+                    known_in[t] = nv
+                    work.append(t)
+        for k, o in promoted.items():
+            if k in reached:
+                (self.pslots if k in pushes else self.slots)[k] = (names[o], o in known_in[k])
+        self.slot_private = self.private_slots(promoted, pushes, known_in, reached, state, after, targets,
+                                               low, names, unknown_read)
+        for k, i in enumerate(insns):
+            if i.mnemonic == 'call' and k in reached and after.get(k) is not None and \
+                    not (i.operands[0].type == X.X86_OP_IMM and i.operands[0].imm & 0xFFFFFFFF ==
+                         i.address + i.size):
+                self.slot_checks[k] = after[k]
+        self.slot_names = sorted(set(nm for nm, _ in list(self.slots.values()) + list(self.pslots.values())))
+
+    SAVED = ('ebx', 'esi', 'edi', 'ebp')
+
+    def prologue_floor(self, state, targets):
+        """esp's offset at the end of the prologue: below the saved
+        registers and the locals it reserves. Outgoing arguments are pushed
+        below it. The prologue runs from the entry to its last save of a
+        register not yet written, or `sub esp, N`, before any call, branch
+        or other move of esp. A push of anything else counts as reserving
+        a local only when a save follows it."""
+        insns = self.insns
+        idx = {i.address: n for n, i in enumerate(insns)}
+        k = idx.get(self.entry)
+        floor = 0
+        written = set()
+        while k is not None and k < len(insns) and state[k] is not None and state[k][0] is not None:
+            i = insns[k]
+            if k in targets and i.address != self.entry:
+                break
+            mn = i.mnemonic
+            ops = i.operands
+            d = state[k][0]
+            if mn == 'push' and ops[0].type == X.X86_OP_REG and i.op_str in self.SAVED and \
+                    i.op_str not in written:
+                floor = d - 4
+            elif mn == 'sub' and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_ESP and \
+                    ops[1].type == X.X86_OP_IMM:
+                floor = d - self.sdisp(ops[1].imm & 0xFFFFFFFF)
+            elif mn == 'push':
+                pass  # reserves a local if a save follows
+            elif mn == 'call' or mn.startswith('j') or mn.startswith('ret') or mn.startswith('loop'):
+                break
+            else:
+                try:
+                    _, wr_ids = i.regs_access()
+                except Exception:
+                    break
+                names = {i.reg_name(r) for r in wr_ids}
+                if names & {'esp', 'sp'}:
+                    if not (mn == 'mov' and i.op_str == 'ebp, esp'):
+                        break
+                written |= {self.FULL_REG.get(r, r) for r in names}
+            k = idx.get(i.address + i.size)
+        return floor
+
+    FULL_REG = {'bl': 'ebx', 'bh': 'ebx', 'bx': 'ebx', 'si': 'esi', 'di': 'edi', 'bp': 'ebp'}
+
+    def private_slots(self, promoted, pushes, known_in, reached, state, after, targets, low, names,
+                      unknown_read):
+        """Locals whose memory copy nothing ever reads, so their stores can
+        go: in this function's own frame (below the return address) and
+        below any escaped address, every read of them finds the local
+        known, and no callee's arguments cover them."""
+        if unknown_read or os.environ.get('RECOMP_STACK_VERIFY'):
+            return set()
+        for i in self.insns:  # code elsewhere would find the frame unwritten
+            mn = i.mnemonic
+            if mn == 'jmp' or (mn.startswith('j') and mn != 'jmp'):
+                o = i.operands[0]
+                if o.type != X.X86_OP_IMM:
+                    if not (o.type == X.X86_OP_MEM and o.mem.index not in self.NO_INDEX):
+                        return set()
+                    if any(t not in self.addrs for t in self.jump_targets(i)):
+                        return set()
+                elif (o.imm & 0xFFFFFFFF) not in self.addrs:
+                    return set()
+        floor = self.prologue_floor(state, targets)
+        cand = {o for o in names if floor <= o < 0 and o + 4 <= low}
+        for k, o in promoted.items():
+            if o not in cand:
+                continue
+            i = self.insns[k]
+            reads = i.mnemonic == 'pop' if k in pushes else 'r' in (self.slot_form(i) or 'r')
+            if reads and (k not in reached or o not in known_in[k]):
+                cand.discard(o)
+        for k, i in enumerate(self.insns):
+            if i.mnemonic != 'call' or k not in reached or not cand:
+                continue
+            d = state[k][0]
+            if d is None:
+                return set()
+            keep = self.call_keeps(k, d, after.get(k), targets)
+            cand = {o for o in cand if o + 4 <= d or (keep is not None and o >= keep)}
+        return {names[o] for o in cand}
+
+    def cfg(self):
+        """Instruction index by address, and each instruction's successors."""
+        insns = self.insns
+        idx = {i.address: k for k, i in enumerate(insns)}
+        succ = []
+        for i in insns:
+            mn = i.mnemonic.split(' ')[-1]
+            nxt = i.address + i.size
+            s = []
+            if mn.startswith('ret') or mn in ('int3', 'ud2', 'hlt'):
+                pass
+            elif mn == 'call':
+                if nxt in idx:
+                    s.append(idx[nxt])
+            else:
+                if mn != 'jmp' and nxt in idx:
+                    s.append(idx[nxt])
+                s.extend(idx[t] for t in self.jump_targets(i) if t in idx)
+            succ.append(s)
+        return idx, succ
+
+    def frame_flow(self, idx, succ, strict):
+        """(esp offset, ebp frame offset) before each instruction, None
+        where unreached, and esp's offset after each one. A string says why
+        the function's frame cannot be followed. strict also refuses any
+        way the frame's address could get out, and exception handlers."""
+        insns = self.insns
+        n = len(insns)
+        self.frame_out = None
+        self.frame_low = float('inf')
+        state = [None] * n
+        root = idx[self.entry]
+        state[root] = (0, None)
+        work = [root]
+        after = {}
+        while work:
+            k = work.pop()
+            d, f = state[k]
+            i = insns[k]
+            if strict:
+                why = self.frame_escape(i, d, f)
+                if why and why[1:].startswith('sp escapes') or why and why[1:].startswith('bp escapes'):
+                    self.frame_out = why
+                    self.frame_low = min(self.frame_low, self.escape_low(i, d, f))
+                elif why:
+                    return why
+                if i.mnemonic == 'call' and i.operands[0].type == X.X86_OP_IMM:
+                    t = i.operands[0].imm & 0xFFFFFFFF
+                    if t != i.address + i.size and t in self.ctx.entries and not self.inline_stub(t) and \
+                            self.ret_pop(t, moved=True):
+                        return 'calls %#x, which leaves esp moved (an exception frame)' % t
+            a = self.frame_after(k, d, f, idx)
+            if a == 'bad':
+                return 'frame lost at %#x: %s %s' % (i.address, i.mnemonic, i.op_str)
+            after[k] = a[0]
+            for t in succ[k]:
+                v = state[t]
+                if v is None:
+                    nv = a
+                else:
+                    if v[1] != a[1]:
+                        return 'ebp differs between paths at %#x' % insns[t].address
+                    nv = (v[0] if v[0] == a[0] else None, v[1])
+                if nv != v:
+                    state[t] = nv
+                    work.append(t)
+        return state, after
+
+    NO_INDEX = (0, getattr(X, 'X86_REG_EIZ', -1))
+
+    def frame_escape(self, i, d, f):
+        """Why the instruction may let the frame's address out, or None.
+        Reasons that start 'esp escapes' or 'ebp escapes' leave the frame
+        followable: frame_flow only notes them (self.frame_out)."""
+        mn = i.mnemonic.split(' ')[-1]
+        ops = i.operands
+        why = '%s %s' % (i.mnemonic, i.op_str)
+        if mn in ('pushal', 'popal', 'pusha', 'popa', 'enter'):
+            return 'esp escapes at %#x: %s' % (i.address, why)
+        if any(op.type == X.X86_OP_MEM and op.mem.segment == X.X86_REG_FS and op.access & capstone.CS_AC_WRITE
+               for op in ops):
+            # A handler record's address goes into fs:[0]. Nothing resumes
+            # inside a function after an exception (RaiseException stops the
+            # program), so this is one more way the frame's address escapes.
+            return 'esp escapes at %#x (exception frame): %s' % (i.address, why)
+        sp, bp = (X.X86_REG_ESP, X.X86_REG_SP), (X.X86_REG_EBP, X.X86_REG_BP)
+        frame = f is not None
+        for n, op in enumerate(ops):
+            if op.type == X.X86_OP_REG:
+                if op.reg in sp:
+                    if n == 0 and mn in ('add', 'sub', 'and', 'mov', 'lea'):
+                        continue  # esp itself changes
+                    if n == 1 and mn == 'mov' and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_EBP:
+                        continue  # mov ebp, esp: the frame
+                    if n == 1 and mn == 'xor' and ops[0].type == X.X86_OP_REG and ops[0].reg not in sp + bp:
+                        continue  # the /GS cookie, esp ^ __security_cookie
+                    return 'esp escapes at %#x: %s' % (i.address, why)
+                if frame and op.reg in bp and op.access & capstone.CS_AC_READ:
+                    if n == 1 and mn == 'mov' and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_ESP:
+                        continue  # mov esp, ebp
+                    return 'ebp escapes at %#x: %s' % (i.address, why)
+            elif op.type == X.X86_OP_MEM:
+                m = op.mem
+                if m.index in sp or (frame and m.index in bp):
+                    return 'esp escapes at %#x: %s' % (i.address, why)
+                if m.base in sp or (frame and m.base in bp):
+                    if mn == 'lea' and m.index not in self.NO_INDEX:
+                        return 'esp escapes at %#x: %s' % (i.address, why)
+                    if mn == 'lea':
+                        dst = ops[0].reg
+                        if dst == X.X86_REG_ESP or (dst == X.X86_REG_EBP and m.base in sp):
+                            continue
+                        return 'esp escapes at %#x: %s' % (i.address, why)
+        if frame and mn == 'push' and ops and ops[0].type == X.X86_OP_REG and ops[0].reg in bp:
+            return 'ebp escapes at %#x: %s' % (i.address, why)
+        return None
+
+    def frame_after(self, k, d, f, idx):
+        """(esp offset, ebp frame offset) after instruction k; 'bad' if the
+        frame can no longer be followed."""
+        i = self.insns[k]
+        mn = i.mnemonic.split(' ')[-1]
+        ops = i.operands
+        if mn == 'leave':
+            return 'bad' if f is None else (f + 4, None)
+        if ops and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_EBP and \
+                ops[0].access & capstone.CS_AC_WRITE:
+            if mn == 'mov' and ops[1].type == X.X86_OP_REG and ops[1].reg == X.X86_REG_ESP:
+                return 'bad' if d is None else (d, d)
+            if mn == 'lea' and ops[1].mem.base == X.X86_REG_ESP:
+                return 'bad' if d is None else (d, d + self.sdisp(ops[1].mem.disp))
+            return (self.esp_after(k, d, idx) if d is not None else None, None)
+        if ops and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_ESP and len(ops) == 2:
+            src = ops[1]
+            if mn == 'mov' and src.type == X.X86_OP_REG and src.reg == X.X86_REG_EBP:
+                return (f, f)
+            if mn == 'lea' and src.mem.base == X.X86_REG_EBP and f is not None:
+                return (f + self.sdisp(src.mem.disp), f)
+        try:
+            _, wr_ids = i.regs_access()
+        except Exception:
+            return 'bad'
+        if f is not None and any(i.reg_name(r) in ('ebp', 'bp') for r in wr_ids):
+            f = None  # pop ebp, or ebp reused
+        return (None if d is None else self.esp_after(k, d, idx), f)
+
+    @staticmethod
+    def sdisp(v):
+        return v if v < 0x80000000 else v - 0x100000000
+
+    def esp_after(self, k, d, idx):
+        """esp's offset after instruction k, given d before it; None if unknown."""
+        i = self.insns[k]
+        mn = i.mnemonic.split(' ')[-1]
+        ops = i.operands
+        if mn in ('push', 'pushfd', 'pushf'):
+            return d - 4
+        if mn in ('pop', 'popfd', 'popf'):
+            return d + 4
+        if mn == 'call':
+            return self.call_pop(k, d, idx)
+        if mn in ('add', 'sub') and ops and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_ESP \
+                and ops[1].type == X.X86_OP_IMM:
+            v = self.sdisp(ops[1].imm & 0xFFFFFFFF)
+            return d + v if mn == 'add' else d - v
+        if mn == 'lea' and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_ESP and \
+                ops[1].mem.base == X.X86_REG_ESP and ops[1].mem.index in self.NO_INDEX:
+            return d + self.sdisp(ops[1].mem.disp)
+        try:
+            _, wr_ids = i.regs_access()
+        except Exception:
+            return None
+        if any(i.reg_name(r) in ('esp', 'sp') for r in wr_ids):
+            return None
+        return d
+
+    def call_pop(self, k, d, idx):
+        """esp's offset after the call at k: the arguments the callee pops.
+
+        A translated callee's own `ret N` says. For an indirect call, the
+        move a learn build measured there (stack_pops); None if it saw none
+        or several. The check after the call catches a callee that differs."""
+        i = self.insns[k]
+        op = i.operands[0]
+        nxt = i.address + i.size
+        if op.type == X.X86_OP_IMM:
+            t = op.imm & 0xFFFFFFFF
+            if t == nxt:
+                return d - 4
+            inl = self.inline_stub(t)
+            if inl:
+                return d + sum(int(x) for x in re.findall(r'esp \+= (\d+)', inl))
+            pop = self.ret_pop(t)
+            return None if pop is None else d + pop
+        inl = self.inline_import(op)
+        if inl:
+            return d + sum(int(x) for x in re.findall(r'esp \+= (\d+)', inl))
+        moves = self.stack_pops().get(i.address)
+        if moves and len(moves) == 1:
+            return d + next(iter(moves))
+        return None
+
+    def learn_site(self, ins):
+        """Whether a RECOMP_STACK_LEARN build measures esp across ins: the
+        indirect calls, whose callee (and so its arguments) is not known."""
+        return bool(os.environ.get('RECOMP_STACK_LEARN')) and ins.mnemonic == 'call' and \
+            ins.operands[0].type != X.X86_OP_IMM and not self.inline_import(ins.operands[0])
+
+    def stack_pops(self):
+        """How far esp moved across each indirect call in a learn build's
+        runs (RECOMP_STACK_POPS, lines of `site move`): site -> moves."""
+        pops = getattr(self.ctx, 'stack_pops', None)
+        if pops is None:
+            pops = {}
+            path = os.environ.get('RECOMP_STACK_POPS')
+            if path:
+                with open(path) as f:
+                    for line in f:
+                        site, move = line.split()
+                        pops.setdefault(int(site, 16), set()).add(int(move))
+            self.ctx.stack_pops = pops
+        return pops
+
+    def ret_pop(self, t, moved=False):
+        """How far a translated function's return moves esp past the
+        return address: its `ret N`, plus wherever its own esp stands then
+        (not 0 for the exception prolog helpers, which leave a record
+        pushed). None if its returns disagree or cannot be followed.
+        moved=True asks instead whether it returns with esp moved."""
+        cache = self.ctx.__dict__.setdefault('ret_pops', {})
+        if t not in cache:
+            cache[t] = None  # while working it out (a recursive callee)
+            cache[t] = self.callee_exit(t)
+        v = cache[t]
+        if moved:
+            return v is not None and v[1] != 0
+        return None if v is None else v[0] + v[1]
+
+    def callee_exit(self, t):
+        """(N of its ret N, esp's offset at its returns) for function t."""
+        ranges = self.ctx.functions.get(t)
+        if not ranges:
+            return None
+        try:
+            c = FunctionTranslator(self.ctx, t, ranges)
+            c.decode()
+        except Exception:
+            return None
+        if t not in c.addrs:
+            return None
+        idx, succ = c.cfg()
+        for i in c.insns:
+            mn = i.mnemonic
+            if mn == 'jmp':
+                o = i.operands[0]
+                if o.type == X.X86_OP_IMM:
+                    if (o.imm & 0xFFFFFFFF) not in c.addrs:
+                        return None  # on into another function
+                elif not (o.type == X.X86_OP_MEM and o.mem.index not in self.NO_INDEX):
+                    return None  # through a pointer, not a jump table
+        flow = c.frame_flow(idx, succ, False)
+        if isinstance(flow, str):
+            return None
+        state, _ = flow
+        # A return whose esp is unknown (after an indirect call no run has
+        # measured) is taken to be at 0, as every function's is but the
+        # exception prolog helpers'. Theirs are known. The check after each
+        # call stops the program if this is ever wrong.
+        exits = set()
+        for k, i in enumerate(c.insns):
+            if i.mnemonic == 'ret' and state[k] is not None:
+                exits.add((i.operands[0].imm if i.operands else 0, state[k][0]))
+        if any(e[1] not in (None, 0) for e in exits):
+            return exits.pop() if len(exits) == 1 else None
+        if any(e[1] is None for e in exits) and c.moves_esp_unknown():
+            return None
+        exits = {(n, 0) for n, _ in exits}
+        return exits.pop() if len(exits) == 1 else None
+
+    def slot_form(self, ins):
+        """Whether ins translates to plain rd32(A) / wr32(A, ...) uses of its
+        memory operand, and nothing else of A; 'r', 'w' or 'rw', else None."""
+        try:
+            stmts, _ = self._one(ins)
+        except Exception:
+            return None
+        text = '\n'.join(stmts)
+        r = text.count('rd32(A)')
+        w = len(self.SLOT_WR.findall(text))
+        rest = self.SLOT_WR.sub('', text.replace('rd32(A)', '').replace('RT_EA A = ', ''))
+        if re.search(r'\bA\b', rest) or not (r or w) or r > 1 or w > 1:
+            return None
+        return ('r' if r else '') + ('w' if w else '')
+
+    def push_form(self, ins):
+        """Whether push reg/imm or pop reg translates to one plain
+        wr32(esp, v) or rd32(esp)."""
+        op = ins.operands[0] if ins.operands else None
+        if op is None or op.type == X.X86_OP_MEM or ins.mnemonic not in ('push', 'pop'):
+            return False
+        try:
+            stmts, _ = self._one(ins)
+        except Exception:
+            return False
+        text = '\n'.join(stmts)
+        key = 'wr32(esp, v);' if ins.mnemonic == 'push' else 'rd32(esp)'
+        return text.count(key) == 1 and text.count('esp') == 2
+
+    def push_rewrite(self, stmts, k):
+        name, known = self.pslots[k]
+        if self.insns[k].mnemonic == 'push':
+            store = '' if name in self.slot_private else 'wr32(esp, v); '
+            return [x.replace('wr32(esp, v);', '%s%s = v;' % (store, name)) for x in stmts]
+        read = self.verified(name, 'rd32(esp)', k) if known else '(%s = rd32(esp))' % name
+        return [x.replace('rd32(esp)', read) for x in stmts]
+
+    def verified(self, name, mem, k):
+        if not os.environ.get('RECOMP_STACK_VERIFY'):
+            return name
+        return 'rt_stack_check(g, %s, %s, %s)' % (hexu(self.insns[k].address), name, mem)
+
+    def escape_low(self, i, d, f):
+        """The lowest frame offset the escape at i lets a pointer reach.
+        A lea of a frame address passes an object there, which extends up.
+        Any other escape (esp or ebp copied, an exception record) exposes
+        the whole frame."""
+        ops = i.operands
+        if i.mnemonic == 'lea' and ops[1].mem.index in self.NO_INDEX:
+            m = ops[1].mem
+            if m.base == X.X86_REG_ESP and d is not None:
+                return d + self.sdisp(m.disp)
+            if m.base == X.X86_REG_EBP and f is not None:
+                return f + self.sdisp(m.disp)
+        return float('-inf')
+
+    def moves_esp_unknown(self):
+        """Whether the function moves esp by an amount the frame flow cannot
+        follow (sub esp, eax in the exception prolog helpers, alignment),
+        rather than only through an indirect call."""
+        for i in self.insns:
+            ops = i.operands
+            if not ops or ops[0].type != X.X86_OP_REG or ops[0].reg != X.X86_REG_ESP:
+                continue
+            mn = i.mnemonic
+            if mn in ('add', 'sub') and ops[1].type == X.X86_OP_IMM:
+                continue
+            if mn == 'lea' and ops[1].mem.index in self.NO_INDEX:
+                continue
+            if mn == 'mov' and ops[1].type == X.X86_OP_REG and ops[1].reg == X.X86_REG_EBP:
+                continue
+            if mn in ('push', 'pop', 'call', 'ret'):
+                continue
+            return True
+        return False
+
+    def callee_reach(self, t):
+        """How many bytes of its caller's stack, from its arguments up,
+        function t can touch: the top of the incoming arguments it uses.
+        None if it lets its frame's address out or cannot be followed."""
+        cache = self.ctx.__dict__.setdefault('callee_reach', {})
+        if t in cache:
+            return cache[t]
+        cache[t] = None
+        ranges = self.ctx.functions.get(t)
+        if not ranges or self.inline_stub(t):
+            return None
+        try:
+            c = FunctionTranslator(self.ctx, t, ranges)
+            c.decode()
+        except Exception:
+            return None
+        if t not in c.addrs:
+            return None
+        for i in c.insns:
+            if i.mnemonic == 'jmp':
+                o = i.operands[0]
+                if o.type != X.X86_OP_IMM or (o.imm & 0xFFFFFFFF) not in c.addrs:
+                    return None  # on into another function
+        idx, succ = c.cfg()
+        flow = c.frame_flow(idx, succ, True)
+        if isinstance(flow, str) or c.frame_out:
+            return None
+        state, _ = flow
+        top = 4
+        for k, i in enumerate(c.insns):
+            if state[k] is None or i.mnemonic == 'lea':
+                continue
+            d, f = state[k]
+            for op in i.operands:
+                if op.type != X.X86_OP_MEM:
+                    continue
+                m = op.mem
+                if m.base == X.X86_REG_ESP:
+                    b = d
+                elif m.base == X.X86_REG_EBP and f is not None:
+                    b = f
+                else:
+                    continue
+                if b is None or m.index not in self.NO_INDEX:
+                    return None
+                top = max(top, b + self.sdisp(m.disp) + op.size)
+        cache[t] = top - 4
+        return cache[t]
+
+    def call_keeps(self, k, d, after, targets):
+        """In a frame that never escapes, a callee can write only its own
+        arguments: the bytes just above esp at the call. Returns the lowest
+        slot offset a local keeps its value across the call at k, or None
+        to forget them all. The argument size is what the callee pops, or
+        the caller's `add esp, N` after it. For neither, it is the bytes
+        pushed or reserved just before the call."""
+        if d is None or after is None:
+            return None
+        i = self.insns[k]
+        if i.operands[0].type == X.X86_OP_IMM and i.operands[0].imm & 0xFFFFFFFF == i.address + i.size:
+            return d - 4  # call $+5: no callee
+        pop = after - d
+        if pop > 0:
+            return d + pop
+        if pop < 0:
+            return None
+        if k + 1 < len(self.insns):
+            ni = self.insns[k + 1]
+            if ni.mnemonic == 'add' and ni.operands[0].type == X.X86_OP_REG and \
+                    ni.operands[0].reg == X.X86_REG_ESP and ni.operands[1].type == X.X86_OP_IMM:
+                return d + self.sdisp(ni.operands[1].imm & 0xFFFFFFFF)
+        if i.operands[0].type == X.X86_OP_IMM:
+            reach = self.callee_reach(i.operands[0].imm & 0xFFFFFFFF)
+            if reach is not None:
+                return d + reach
+        size = 0
+        j = k - 1
+        while j >= 0:
+            ij = self.insns[j]
+            if ij.address + ij.size != self.insns[j + 1].address or j + 1 in targets:
+                return None  # another path may set up arguments
+            mn = ij.mnemonic
+            if mn in ('ret', 'jmp'):
+                break
+            if mn.startswith('j') or mn.startswith('rep') or mn.startswith('loop'):
+                return None
+            ops = ij.operands
+            # Arguments may be pushed before an earlier call (f(g(x), y)
+            # pushes y, then calls g). Count on past calls and releases:
+            # too many bytes only forgets more.
+            if mn == 'push':
+                size += 4
+            elif mn == 'sub' and ops[0].type == X.X86_OP_REG and ops[0].reg == X.X86_REG_ESP and \
+                    ops[1].type == X.X86_OP_IMM:
+                size += self.sdisp(ops[1].imm & 0xFFFFFFFF)
+            elif mn in ('call', 'pop') or (mn == 'add' and ops[0].type == X.X86_OP_REG and
+                                           ops[0].reg == X.X86_REG_ESP and ops[1].type == X.X86_OP_IMM):
+                pass
+            else:
+                try:
+                    _, wr_ids = ij.regs_access()
+                except Exception:
+                    return None
+                if any(ij.reg_name(r) in ('esp', 'sp') for r in wr_ids):
+                    return None
+            j -= 1
+        return d + size
+
+    def slot_rewrite(self, stmts, k):
+        name, known = self.slots[k]
+        read = self.verified(name, 'rd32(A)', k) if known else '(%s = rd32(A))' % name
+        store = '' if name in self.slot_private else ' wr32(A, %s);' % name
+        return [self.SLOT_WR.sub(lambda m: '%s = (uint32_t)(%s);%s' % (name, m.group(1), store),
+                                 s.replace('rd32(A)', read)) for s in stmts]
+
     def jump_targets(self, ins):
         """Direct jumps out of an instruction within this function, and a
         call's return point.
@@ -555,6 +1260,7 @@ class FunctionTranslator:
     def translate(self):
         self.decode()
         self.flag_analysis()
+        self.stack_analysis()
         body = []
         prev_falls_to = None
         for k, ins in enumerate(self.insns):
@@ -563,6 +1269,16 @@ class FunctionTranslator:
             body.append(('L_%08x:' % ins.address, ins))
             try:
                 stmts, falls = self.one(ins)
+                if k in self.slots:
+                    stmts = self.slot_rewrite(stmts, k)
+                if k in self.pslots:
+                    stmts = self.push_rewrite(stmts, k)
+                if falls and self.learn_site(ins):
+                    stmts = ['uint32_t s_b = esp;'] + stmts + ['rt_stack_learn(%s, esp - s_b);' % hexu(ins.address)]
+                if k in self.slot_checks and falls:
+                    stmts = stmts + ['if (esp != (uint32_t)(s_e0 + (%d))) rt_fatal(g, %s, "esp after a call is not '
+                                     'where the stack analysis expected (RECOMP_STACK)");'
+                                     % (self.slot_checks[k], hexu(ins.address))]
             except Unsupported as e:
                 text = '%s %s' % (ins.mnemonic, ins.op_str)
                 self.unimpl.append((ins.address, ins.mnemonic, str(e)))
@@ -584,6 +1300,8 @@ class FunctionTranslator:
             body.append('    ' + self.goto(prev_falls_to, None))
 
         out = ['void %s%08x(Guest* RT_RESTRICT g)' % (self.ctx.prefix, self.entry), '{', '    REGS_DECL;', '    REGS_LOAD;']
+        if self.slot_checks or self.slot_names:
+            out.append('    uint32_t s_e0 = esp;%s' % ''.join(' uint32_t %s;' % s for s in self.slot_names))
         if self.insns and self.insns[0].address != self.entry:
             out.append('    goto L_%08x;' % self.entry)
             self.labels.add(self.entry)
