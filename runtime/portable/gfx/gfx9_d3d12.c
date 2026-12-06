@@ -1812,7 +1812,21 @@ typedef struct PsoKey {
 	uint32_t rtv[G9_MAX_RT], dsv;
 } PsoKey;
 
-#define PSO_FAILED ((void *)1)
+/*
+ * A cached pipeline. Ones for game shaders are built by the pipeline
+ * workers; the slot keeps the description and shaders until then.
+ */
+typedef struct PsoSlot {
+	ID3D12PipelineState *volatile p;
+	volatile LONG state;
+	int orphan;
+	struct PsoSlot *job_next;
+	D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
+	D3D12_INPUT_ELEMENT_DESC e[16];
+	WCHAR name[17];
+	ID3DBlob *vs, *ps;
+	uint64_t vsid, psid;
+} PsoSlot;
 
 static Cache g_pso_c;
 static uint64_t *g_dead_ids;
@@ -1834,8 +1848,8 @@ static int stencil_op(uint32_t o)
  * scene asks for hundreds. The file is rewritten when new ones were made.
  */
 static ID3D12PipelineLibrary *g_lib;
-static int g_lib_dirty;
-static uint32_t g_lib_hits;
+static SRWLOCK g_lib_lock = SRWLOCK_INIT;
+static volatile LONG g_lib_dirty, g_lib_hits;
 
 static void lib_path(char *path, size_t n)
 {
@@ -1870,20 +1884,21 @@ static void lib_init(void)
 	ID3D12Device1_Release(d1);
 }
 
-static void lib_save(void)
+static void lib_write(void)
 {
 	char path[1200], tmp[1220];
 
-	if (!g_lib || !g_lib_dirty)
+	if (!InterlockedExchange(&g_lib_dirty, 0))
 		return;
-	g_lib_dirty = 0;
+	AcquireSRWLockExclusive(&g_lib_lock);
 	SIZE_T n = ID3D12PipelineLibrary_GetSerializedSize(g_lib);
 	void *b = malloc(n);
 
-	if (!b || FAILED(ID3D12PipelineLibrary_Serialize(g_lib, b, n))) {
-		free(b);
+	if (b && FAILED(ID3D12PipelineLibrary_Serialize(g_lib, b, n)))
+		free(b), b = NULL;
+	ReleaseSRWLockExclusive(&g_lib_lock);
+	if (!b)
 		return;
-	}
 	lib_path(path, sizeof(path));
 	snprintf(tmp, sizeof(tmp), "%s.%lu", path, GetCurrentProcessId());
 	FILE *f = fopen(tmp, "wb");
@@ -1913,14 +1928,152 @@ static void lib_name(WCHAR name[17], const PsoKey *k, ID3DBlob *vs,
 	name[16] = 0;
 }
 
+static ID3D12PipelineState *pso_build(PsoSlot *s)
+{
+	ID3D12PipelineState *p = NULL;
+	HRESULT hr = E_FAIL;
+
+	if (g_lib) {
+		AcquireSRWLockShared(&g_lib_lock);
+		hr = ID3D12PipelineLibrary_LoadGraphicsPipeline(
+			g_lib, s->name, &s->d, &IID_ID3D12PipelineState,
+			(void **)&p);
+		ReleaseSRWLockShared(&g_lib_lock);
+		if (SUCCEEDED(hr))
+			InterlockedIncrement(&g_lib_hits);
+	}
+	if (FAILED(hr)) {
+		hr = ID3D12Device_CreateGraphicsPipelineState(
+			g_dev, &s->d, &IID_ID3D12PipelineState, (void **)&p);
+		if (SUCCEEDED(hr) && g_lib) {
+			AcquireSRWLockExclusive(&g_lib_lock);
+			if (SUCCEEDED(ID3D12PipelineLibrary_StorePipeline(
+				    g_lib, s->name, p)))
+				InterlockedExchange(&g_lib_dirty, 1);
+			ReleaseSRWLockExclusive(&g_lib_lock);
+		}
+	}
+	if (FAILED(hr)) {
+		rt_log("[d3d12] pipeline for shaders %llu/%llu: %08lx\n",
+		       (unsigned long long)s->vsid,
+		       (unsigned long long)s->psid, (unsigned long)hr);
+		p = NULL;
+	}
+	ID3D10Blob_Release(s->vs), ID3D10Blob_Release(s->ps);
+	s->vs = s->ps = NULL;
+	return p;
+}
+
+/*
+ * Pipeline workers. The driver can take hundreds of milliseconds to make
+ * one pipeline, so draws with a new game shader are skipped until a
+ * worker has it ready. They also write the pipeline cache file.
+ */
+static SRWLOCK g_pso_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_pso_cv = CONDITION_VARIABLE_INIT;
+static PsoSlot *g_pso_jobs, **g_pso_tail = &g_pso_jobs;
+static int g_pso_workers, g_pso_save;
+
+static DWORD WINAPI pso_worker(void *arg)
+{
+	(void)arg;
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	for (;;) {
+		AcquireSRWLockExclusive(&g_pso_lock);
+		while (!g_pso_jobs && !g_pso_save)
+			SleepConditionVariableSRW(&g_pso_cv, &g_pso_lock,
+						  INFINITE, 0);
+		PsoSlot *s = g_pso_jobs;
+
+		if (s) {
+			g_pso_jobs = s->job_next;
+			if (!g_pso_jobs)
+				g_pso_tail = &g_pso_jobs;
+		} else {
+			g_pso_save = 0;
+		}
+		ReleaseSRWLockExclusive(&g_pso_lock);
+		if (!s) {
+			lib_write();
+			continue;
+		}
+		ID3D12PipelineState *p = pso_build(s);
+
+		AcquireSRWLockExclusive(&g_pso_lock);
+		int orphan = s->orphan;
+
+		s->p = p;
+		InterlockedExchange(&s->state, p ? V_READY : V_FAILED);
+		ReleaseSRWLockExclusive(&g_pso_lock);
+		if (orphan) {
+			if (p)
+				ID3D12PipelineState_Release(p);
+			free(s);
+		}
+	}
+	return 0;
+}
+
+/* Queues s for a worker: 0 if there are none. */
+static int pso_push(PsoSlot *s)
+{
+	if (!g_pso_workers) {
+		for (int i = 0; i < 2; ++i) {
+			HANDLE h = CreateThread(NULL, 0, pso_worker, NULL, 0,
+						NULL);
+			if (h)
+				CloseHandle(h), g_pso_workers++;
+		}
+		if (!g_pso_workers)
+			return 0;
+	}
+	AcquireSRWLockExclusive(&g_pso_lock);
+	s->job_next = NULL;
+	*g_pso_tail = s;
+	g_pso_tail = &s->job_next;
+	ReleaseSRWLockExclusive(&g_pso_lock);
+	WakeConditionVariable(&g_pso_cv);
+	return 1;
+}
+
+/* Frees a slot, or leaves it to the worker still building it. */
+static void pso_drop(PsoSlot *s)
+{
+	AcquireSRWLockExclusive(&g_pso_lock);
+	int pending = s->state == V_PENDING;
+
+	if (pending)
+		s->orphan = 1;
+	ReleaseSRWLockExclusive(&g_pso_lock);
+	if (pending)
+		return;
+	if (s->p)
+		defer_release(s->p);
+	free(s);
+}
+
+static void lib_save(void)
+{
+	if (!g_lib || !g_lib_dirty)
+		return;
+	if (!g_pso_workers) {
+		lib_write();
+		return;
+	}
+	AcquireSRWLockExclusive(&g_pso_lock);
+	g_pso_save = 1;
+	ReleaseSRWLockExclusive(&g_pso_lock);
+	WakeConditionVariable(&g_pso_cv);
+}
+
 static ID3D12PipelineState *pso_get(const PsoKey *k, ID3DBlob *vs,
 				    ID3DBlob *ps, const SmInfo *vi)
 {
 	uint64_t h;
-	ID3D12PipelineState *p = cache_get(&g_pso_c, k, sizeof(*k), &h);
+	PsoSlot *s = cache_get(&g_pso_c, k, sizeof(*k), &h);
 
-	if (p)
-		return p == PSO_FAILED ? NULL : p;
+	if (s)
+		return s->state == V_READY ? s->p : NULL;
 	PROF(P_PSO);
 	D3D12_GRAPHICS_PIPELINE_STATE_DESC d;
 	D3D12_BLEND_DESC *bs = &d.BlendState;
@@ -2008,37 +2161,27 @@ static ID3D12PipelineState *pso_get(const PsoKey *k, ID3DBlob *vs,
 		d.RTVFormats[i] = k->rtv[i];
 	d.DSVFormat = k->dsv;
 	d.SampleDesc.Count = k->samples ? k->samples : 1;
-	WCHAR name[17];
-	HRESULT hr = E_FAIL;
-
-	if (g_lib) {
+	s = calloc(1, sizeof(*s));
+	s->d = d;
+	memcpy(s->e, e, ne * sizeof(*e));
+	s->d.InputLayout.pInputElementDescs = ne ? s->e : NULL;
+	s->vs = vs, s->ps = ps;
+	ID3D10Blob_AddRef(vs), ID3D10Blob_AddRef(ps);
+	s->vsid = k->vs, s->psid = k->ps;
+	s->state = V_PENDING;
+	if (g_lib)
+		lib_name(s->name, k, vs, ps);
+	/* a failed pipeline is remembered too, so it is not tried per draw */
+	cache_put(&g_pso_c, k, sizeof(*k), h, s);
+	if (k->ps >= 16 && !g_sync_compile && pso_push(s))
+		return NULL;
+	{
 		PROF(P_PSO_LOAD);
 
-		lib_name(name, k, vs, ps);
-		hr = ID3D12PipelineLibrary_LoadGraphicsPipeline(
-			g_lib, name, &d, &IID_ID3D12PipelineState,
-			(void **)&p);
-		if (SUCCEEDED(hr))
-			g_lib_hits++;
+		s->p = pso_build(s);
 	}
-	if (FAILED(hr)) {
-		hr = ID3D12Device_CreateGraphicsPipelineState(
-			g_dev, &d, &IID_ID3D12PipelineState, (void **)&p);
-		if (SUCCEEDED(hr) && g_lib &&
-		    SUCCEEDED(ID3D12PipelineLibrary_StorePipeline(g_lib, name,
-								  p)))
-			g_lib_dirty = 1;
-	}
-
-	if (FAILED(hr)) {
-		rt_log("[d3d12] pipeline for shaders %llu/%llu: %08lx\n",
-		       (unsigned long long)k->vs, (unsigned long long)k->ps,
-		       (unsigned long)hr);
-		p = NULL;
-	}
-	/* a failed pipeline is remembered too, so it is not tried per draw */
-	cache_put(&g_pso_c, k, sizeof(*k), h, p ? (void *)p : PSO_FAILED);
-	return p;
+	s->state = s->p ? V_READY : V_FAILED;
+	return s->p;
 }
 
 /* A variant is gone: its pipelines go with the next sweep. */
@@ -2077,8 +2220,7 @@ static void pso_sweep(void)
 		if (!o.e[i].h)
 			continue;
 		if (id_dead(k->vs) || id_dead(k->ps)) {
-			if (o.e[i].val != PSO_FAILED)
-				defer_release(o.e[i].val);
+			pso_drop(o.e[i].val);
 			free(o.e[i].key);
 		} else {
 			cache_place(&g_pso_c, &o.e[i]);
@@ -3306,8 +3448,8 @@ static void prof_frame(uint64_t present_ns)
 	       last ? 600e9 / (double)(now - last) : 0.0, ft[300] / 1e3,
 	       ft[570] / 1e3, ft[594] / 1e3, ft[599] / 1e3, g_n_draws / 600.0,
 	       g_n_state / 600.0, g_n_const / 600.0, present / 6e8,
-	       g_compiles, g_cache_hits, g_pso_c.n, g_lib_hits, g_spare_hits,
-	       g_spare_misses, g_spare_bytes / 1048576.0);
+	       g_compiles, g_cache_hits, g_pso_c.n, (unsigned)g_lib_hits,
+	       g_spare_hits, g_spare_misses, g_spare_bytes / 1048576.0);
 	g_spare_hits = g_spare_misses = 0;
 	line[0] = 0;
 	for (int k = 0; k < P_N; ++k)
