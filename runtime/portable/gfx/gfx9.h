@@ -44,6 +44,8 @@ int g9_init(void *sdl_window, int vsync);
 void g9_resize(uint32_t w, uint32_t h);
 /* Whether a D3DFORMAT can be a texture (use G9_USE_SAMPLE), render target or depth buffer. */
 int g9_format_ok(uint32_t d3dfmt, int use);
+/* The driver hack the game checks as a format: alpha to coverage. */
+#define G9_FMT_ATOC 0x434F5441u /* 'ATOC' */
 
 /* --- resources --------------------------------------------------------------------------------- */
 
@@ -133,7 +135,13 @@ typedef struct G9States {
 	uint8_t sread, swrite;
 	uint8_t blend, src, dst, op, sep_alpha, src_a, dst_a, op_a;
 	uint8_t write_mask[G9_MAX_RT];
-	uint8_t alpha_func, cull, fill, scissor, srgb_write, pad[3];
+	uint8_t alpha_func, cull, fill, scissor, srgb_write;
+	/*
+	 * NVIDIA's alpha to coverage (D3DRS_ADAPTIVETESS_Y = 'ATOC' with the
+	 * alpha test on). Only back ends that answer g9_format_ok(G9_FMT_ATOC)
+	 * see it set.
+	 */
+	uint8_t atoc, pad[2];
 	uint32_t stencil_ref, blend_factor, alpha_ref;
 	float depth_bias, slope_bias;
 } G9States;

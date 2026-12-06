@@ -720,6 +720,11 @@ static void IDirect3D9_CheckDeviceFormat(Guest *g)
 	int ok = g9_format_ok(f, use);
 	if (rtype == RTYPE_VB || rtype == RTYPE_IB)
 		ok = 1;
+	if (f > 0xFFFF && getenv("XIV_D3D9_FOURCC"))
+		rt_log("[d3d9] CheckDeviceFormat '%c%c%c%c' usage %#x rtype %u: %s\n",
+		       (char)f, (char)(f >> 8), (char)(f >> 16),
+		       (char)(f >> 24),
+		       usage, rtype, ok ? "yes" : "no");
 	if (ok && (usage & USAGE_AUTOGENMIPMAP) && fmt_block(f))
 		RET(0x0876087Fu, 7); /* D3DOK_NOAUTOGEN */
 	RET(ok ? D3D_OK : D3DERR_NOTAVAILABLE, 7);
@@ -2769,6 +2774,7 @@ static G9States states(void)
 	r.alpha_ref = rs[24];
 	r.cull = (uint8_t)rs[22], r.fill = (uint8_t)rs[8];
 	r.scissor = rs[174] != 0, r.srgb_write = rs[194] != 0;
+	r.atoc = rs[15] && rs[181] == G9_FMT_ATOC; /* D3DRS_ADAPTIVETESS_Y */
 	r.blend_factor = rs[193];
 	r.depth_bias = u2f(rs[195]), r.slope_bias = u2f(rs[175]);
 	return r;
