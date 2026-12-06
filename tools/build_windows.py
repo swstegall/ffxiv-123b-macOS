@@ -9,7 +9,7 @@ Windows platform layer, the graphics back end and the libraries.
 
 Needs llvm-mingw (UCRT) on PATH or in LLVM_MINGW, and the SDL3 MinGW
 development release in build/dl/SDL3-<version> (fetched on first use).
-XIV_GFX picks the renderer: d3d11 (default), vulkan, gl or null.
+XIV_GFX picks the renderer: d3d11 (default), d3d12, vulkan, gl or null.
 """
 import glob
 import os
@@ -82,6 +82,7 @@ PORTABLE += ['runtime/portable/plat_win.c',
 HOST = [s for s in bp.HOST if '/gfx/' not in s]
 GFX_SOURCES = {
     'd3d11': ['sm_hlsl.c', 'gfx9_d3d11.c'],
+    'd3d12': ['sm_hlsl.c', 'gfx9_d3d12.c'],
     'vulkan': ['sm_glsl.c', 'gfx9_vulkan.c'],
     'gl': ['sm_glsl.c', 'gfx9_gl.c'],
     'null': ['gfx9_null.c'],
@@ -91,6 +92,7 @@ if GFX not in GFX_SOURCES:
 HOST += ['runtime/portable/gfx/' + f for f in GFX_SOURCES[GFX]]
 GFX_LIBS = {
     'd3d11': ['-ld3d11', '-ldxgi', '-ld3dcompiler', '-ldxguid'],
+    'd3d12': ['-ld3d12', '-ldxgi', '-ld3dcompiler', '-ldxguid'],
     'vulkan': ['-lvulkan-1'],
     'gl': ['-lopengl32'],
     'null': [],
