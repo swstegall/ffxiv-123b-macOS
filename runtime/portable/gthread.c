@@ -35,6 +35,7 @@ static RT_TLS uint64_t t_quantum_ns;
  */
 int gt_parallel = 1;
 uint32_t rt_flag_lo, rt_flag_hi; /* guest.h REGS_STORE_CUT (bisecting) */
+uint32_t rt_reg_lo, rt_reg_hi; /* guest.h RT_REGCUT (bisecting) */
 static RT_TLS uint64_t
 	t_wait_ns; /* this thread's time waiting for the lock (gt_wait_ns) */
 static RT_TLS uint64_t t_out_ns,

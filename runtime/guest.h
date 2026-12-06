@@ -225,6 +225,14 @@ extern uint32_t rt_flag_lo, rt_flag_hi;
 		}                                  \
 	} while (0)
 
+/*
+ * Bisecting register liveness (RECOMP_REGS_BISECT translations): calls to
+ * and returns from functions in [rt_reg_lo, rt_reg_hi) save only the
+ * registers the analysis asks for (XIV_REGCUT=lo:hi), the rest save all.
+ */
+extern uint32_t rt_reg_lo, rt_reg_hi;
+#define RT_REGCUT(e) ((uint32_t)(e) >= rt_reg_lo && (uint32_t)(e) < rt_reg_hi)
+
 /* PF: set when the low byte has an even number of 1 bits. 0x6996 is the parity of each nibble. */
 #define PARITY(v)                                                     \
 	((unsigned)(!((0x6996u >> ((((uint32_t)(v) & 0xFFu) ^         \

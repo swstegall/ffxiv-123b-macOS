@@ -307,6 +307,10 @@ int main(int argc, char **argv)
 		sscanf(getenv("XIV_FLAGCUT"), "%x:%x", &rt_flag_lo,
 		       &rt_flag_hi);
 	}
+	if (getenv("XIV_REGCUT")) {
+		extern uint32_t rt_reg_lo, rt_reg_hi;
+		sscanf(getenv("XIV_REGCUT"), "%x:%x", &rt_reg_lo, &rt_reg_hi);
+	}
 	gt_init();
 	k32_set_image_name("ffxivgame.exe");
 	k32_init(GAME_DIR_GUEST, GAME_DIR_GUEST "\\ffxivgame.exe");

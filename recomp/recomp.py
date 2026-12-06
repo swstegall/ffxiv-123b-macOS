@@ -854,7 +854,10 @@ def main():
     def to_store(mm):
         return store_for(int(mm.group(1), 16))
     # RECOMP_REGS=1: not yet run in game, so off by default
-    regs_mod, regs_in, regs_ret = register_liveness(reginfo) if os.environ.get('RECOMP_REGS') and not bisect else ({}, {}, {})
+    # RECOMP_REGS_BISECT=1: both forms, chosen at run time by the callee (guest.h RT_REGCUT)
+    regs_bisect = os.environ.get('RECOMP_REGS_BISECT') and not bisect
+    regs_mod, regs_in, regs_ret = (register_liveness(reginfo) if (os.environ.get('RECOMP_REGS') or regs_bisect)
+                                   and not bisect else ({}, {}, {}))
     # A call with the XMM registers the caller keeps in locals (x86c.py
     # xmm_locals) stored before it and reloaded after.
     call_re = re.compile(r'((?:g->xmm\[[0-7]\] = xl[0-7]; )*)REGS_STORE_TO_([0-9a-f]{8});(.*?)REGS_LOAD;'
@@ -871,11 +874,17 @@ def main():
         full = xs + store_for(t) + mid + 'REGS_LOAD;' + xl
         if t not in regs_in:
             return full
-        return (xmm_only(xs, regs_in[t]) + regs_store(regs_in[t], t in flags_in) + mid + regs_load(regs_mod[t]) +
+        part = (xmm_only(xs, regs_in[t]) + regs_store(regs_in[t], t in flags_in) + mid + regs_load(regs_mod[t]) +
                 xmm_only(xl, regs_mod[t]))
+        if regs_bisect:
+            return 'if (RT_REGCUT(0x%08x)) { %s } else { %s }' % (t, part, full)
+        return part
     for e in done:
         if e in regs_mod:
             ret = regs_store(regs_ret[e], e in flags_out)
+            if regs_bisect:
+                ret = 'if (RT_REGCUT(0x%08x)) { %s } else { %s }' % (
+                    e, ret, 'REGS_STORE;' if e in flags_out else 'REGS_STORE_NOFLAGS;')
         else:
             ret = 'REGS_STORE;' if e in flags_out else ('REGS_STORE_CUT(0x%08x);' % e if bisect else 'REGS_STORE_NOFLAGS;')
         keep = regs_ret.get(e, REG_ALL)
