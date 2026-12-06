@@ -440,6 +440,23 @@ class FunctionTranslator:
             raise Unsupported('segment %s' % ins.reg_name(m.segment))
         return '(uint32_t)(%s)' % (' + '.join(parts) if parts else '0u')
 
+    def ea(self, ins, op):
+        """An instruction's address as an RT_EA (guest.h).
+
+        A register plus a displacement under 64 KB skips the 32-bit wrap:
+        only an address in the first or last 64 KB could wrap, and neither
+        is mapped.
+        """
+        m = op.mem
+        disp = m.disp if m.disp < 0x80000000 else m.disp - 0x100000000
+        if (m.base and not m.index and -0x10000 < disp < 0x10000 and
+                not self.reloc_disp(ins) and
+                m.segment in (0, X.X86_REG_DS, X.X86_REG_ES, X.X86_REG_SS)):
+            b, _, bits = self.reg(ins, m.base)
+            if bits == 32:
+                return 'RT_EA_ADD(%s, %d)' % (b, disp)
+        return self.addr(ins, op)
+
     def reloc_disp(self, ins):
         """The displacement is an absolute image address (relocated at load time)."""
         return ins.disp_offset > 0 and ins.address + ins.disp_offset in self.ctx.relocs
@@ -480,7 +497,7 @@ class FunctionTranslator:
     def mem_prologue(self, ins):
         for op in ins.operands:
             if op.type == X.X86_OP_MEM:
-                return ['uint32_t A = %s;' % self.addr(ins, op)]
+                return ['RT_EA A = %s;' % self.ea(ins, op)]
         return []
 
     # ------------------------------------------------------------------ flags
@@ -853,7 +870,7 @@ class FunctionTranslator:
                 raise Unsupported('16-bit pop')
             if d.type == X.X86_OP_MEM:
                 # the address is computed with esp already incremented
-                return ['{ uint32_t v = rd32(esp); esp += 4; uint32_t A = %s; wr32(A, v); }' % self.addr(ins, d)], True
+                return ['{ uint32_t v = rd32(esp); esp += 4; RT_EA A = %s; wr32(A, v); }' % self.ea(ins, d)], True
             return ['{ uint32_t v = rd32(esp); esp += 4; %s }' % self.wr(ins, d, 'v')], True
         if mn == 'pushal':
             return ['{ uint32_t s = esp; esp -= 32; wr32(esp + 28, eax); wr32(esp + 24, ecx); wr32(esp + 20, edx); '
@@ -1299,7 +1316,7 @@ class FunctionTranslator:
         mod, reg, rm = modrm >> 6, (modrm >> 3) & 7, modrm & 7
         a = hexu(ins.address)
         memop = next((o for o in ins.operands if o.type == X.X86_OP_MEM), None)
-        A = ['uint32_t A = %s;' % self.addr(ins, memop)] if memop is not None else []
+        A = ['RT_EA A = %s;' % self.ea(ins, memop)] if memop is not None else []
         ARITH = {0: '{d} = fr(g, {d} + {s});', 1: '{d} = fr(g, {d} * {s});', 4: '{d} = fr(g, {d} - {s});',
                  5: '{d} = fr(g, {s} - {d});', 6: '{d} = fr(g, {d} / {s});', 7: '{d} = fr(g, {s} / {d});'}
 

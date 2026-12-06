@@ -91,7 +91,7 @@ CFLAGS = ([
     '-fno-strict-aliasing'
 ] + sum((['-I', d] for d in INCLUDE_DIRS), []) + ['-I', GEN])
 # speed over build time: these are the game's code
-GEN_FLAGS = ['-O3', CPU, '-flto=thin', '-w']
+GEN_FLAGS = ['-O3', CPU, '-flto=thin', '-w', '-DRT_WIDE_EA']
 PORTABLE = ['runtime/runtime.c', 'runtime/portable/plat_posix.c', 'runtime/portable/gwin.c',
             'runtime/portable/gthread.c', 'runtime/portable/winapi/thunk.c', 'runtime/portable/winapi/pe.c',
             'runtime/portable/winapi/k32.c', 'runtime/portable/vfs.c',

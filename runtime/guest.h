@@ -49,63 +49,82 @@ extern unsigned char *rt_guest_base;
 #define RT_INLINE static inline
 #endif
 
-RT_INLINE uint8_t rd8(uint32_t a)
+/*
+ * RT_EA is the type of a generated instruction's address. With RT_WIDE_EA
+ * (generated code on a fixed-base window) it is a 64-bit offset into the
+ * window: a register plus a small displacement then needs no 32-bit wrap,
+ * and the host load takes it as its own addressing mode. An address that
+ * would wrap points outside the window and faults, as it would have at the
+ * wrapped address.
+ */
+#if defined(RT_WIDE_EA) && defined(RT_GUEST_FIXED)
+typedef uint64_t RT_EA;
+#define EA_PTR(a) \
+	((unsigned char *)(uintptr_t)((uint64_t)(RT_GUEST_FIXED) + (a)))
+#define RT_EA_ADD(r, d) ((uint64_t)(r) + (int64_t)(d))
+#else
+typedef uint32_t RT_EA;
+#define EA_PTR(a) GUEST_PTR(a)
+#define RT_EA_ADD(r, d) ((uint32_t)((r) + (uint32_t)(d)))
+#endif
+
+RT_INLINE uint8_t rd8(RT_EA a)
 {
-	return *GUEST_PTR(a);
+	return *EA_PTR(a);
 }
-RT_INLINE uint16_t rd16(uint32_t a)
+RT_INLINE uint16_t rd16(RT_EA a)
 {
 	uint16_t v;
-	memcpy(&v, GUEST_PTR(a), 2);
+	memcpy(&v, EA_PTR(a), 2);
 	return v;
 }
-RT_INLINE uint32_t rd32(uint32_t a)
+RT_INLINE uint32_t rd32(RT_EA a)
 {
 	uint32_t v;
-	memcpy(&v, GUEST_PTR(a), 4);
+	memcpy(&v, EA_PTR(a), 4);
 	return v;
 }
-RT_INLINE uint64_t rd64(uint32_t a)
+RT_INLINE uint64_t rd64(RT_EA a)
 {
 	uint64_t v;
-	memcpy(&v, GUEST_PTR(a), 8);
+	memcpy(&v, EA_PTR(a), 8);
 	return v;
 }
-RT_INLINE void wr8(uint32_t a, uint8_t v)
+RT_INLINE void wr8(RT_EA a, uint8_t v)
 {
-	*GUEST_PTR(a) = v;
+	*EA_PTR(a) = v;
 }
-RT_INLINE void wr16(uint32_t a, uint16_t v)
+RT_INLINE void wr16(RT_EA a, uint16_t v)
 {
-	memcpy(GUEST_PTR(a), &v, 2);
+	memcpy(EA_PTR(a), &v, 2);
 }
-RT_INLINE void wr32(uint32_t a, uint32_t v)
+RT_INLINE void wr32(RT_EA a, uint32_t v)
 {
-	memcpy(GUEST_PTR(a), &v, 4);
+	memcpy(EA_PTR(a), &v, 4);
 }
-RT_INLINE void wr64(uint32_t a, uint64_t v)
+RT_INLINE void wr64(RT_EA a, uint64_t v)
 {
-	memcpy(GUEST_PTR(a), &v, 8);
+	memcpy(EA_PTR(a), &v, 8);
 }
-RT_INLINE float rdf32(uint32_t a)
+RT_INLINE float rdf32(RT_EA a)
 {
 	float v;
-	memcpy(&v, GUEST_PTR(a), 4);
+	memcpy(&v, EA_PTR(a), 4);
 	return v;
 }
-RT_INLINE double rdf64(uint32_t a)
+RT_INLINE double rdf64(RT_EA a)
 {
 	double v;
-	memcpy(&v, GUEST_PTR(a), 8);
+	memcpy(&v, EA_PTR(a), 8);
 	return v;
 }
-RT_INLINE void wrf32(uint32_t a, float v)
+RT_INLINE void wrf32(RT_EA a, float v)
 {
-	memcpy(GUEST_PTR(a), &v, 4);
+	memcpy(EA_PTR(a), &v, 4);
 }
-RT_INLINE void wrf64(uint32_t a, double v)
+RT_INLINE void wrf64(RT_EA a, double v)
 {
-	memcpy(GUEST_PTR(a), &v, 8);
+	memcpy(EA_PTR(a), &v, 8);
 }
 
 #include "sse.h"
