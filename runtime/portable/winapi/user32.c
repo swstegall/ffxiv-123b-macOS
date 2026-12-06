@@ -450,6 +450,11 @@ static int take(uint32_t tid, uint32_t hwnd, uint32_t lo, uint32_t hi,
 		    ((lo || hi) && (m->message < lo || m->message > hi)))
 			continue;
 		*out = *m;
+		/* WM_KEYFIRST-WM_KEYLAST, WM_MOUSEFIRST-WM_MOUSELAST */
+		if (remove && m->message >= 0x100 && m->message <= 0x109)
+			input_read(INPUT_KEYBOARD);
+		else if (remove && m->message >= 0x200 && m->message <= 0x20E)
+			input_read(INPUT_MOUSE);
 		if (remove) {
 			for (unsigned j = k; j + 1 < q->count; ++j)
 				q->m[(q->head + j) % QUEUE_LEN] =

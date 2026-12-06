@@ -16,6 +16,12 @@ enum { INPUT_KEYBOARD, INPUT_MOUSE, INPUT_KINDS };
 uint8_t input_dik(int sdl_scancode);
 /* Called by the pump for every SDL event (an SDL_Event*). */
 void input_sdl_event(const void *sdl_event);
+/*
+ * XIV_INPUTLOG's latency log: the game took input of a kind (a window
+ * message, say), and a frame was presented.
+ */
+void input_read(int kind);
+void input_presented(void);
 /* The window lost focus: every key and button comes up. */
 void input_release_all(void);
 

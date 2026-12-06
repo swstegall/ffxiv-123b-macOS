@@ -25,6 +25,7 @@
 #include "gfx9.h"
 #include "gthread.h"
 #include "gwin.h"
+#include "input.h"
 #include "plat.h"
 #include "thunk.h"
 #include "user32.h"
@@ -1164,6 +1165,7 @@ static void present(void)
 	}
 	uint64_t p0 = rt_monotonic_ns();
 	g9_present(t);
+	input_presented();
 	pgo_dump(g_dev.frames);
 	g_present_ns += rt_monotonic_ns() - p0;
 	g_dev.frames++;

@@ -189,6 +189,108 @@ static uint8_t dik_of(SDL_Scancode sc)
 	}
 }
 
+/*
+ * XIV_INPUTLOG: input latency, one press or mouse move at a time. It is
+ * timed from when the OS queued it, to when the pump took it, to the
+ * game's first read of that device after, to the next present.
+ */
+static int g_lat_on = -1;
+static struct {
+	int kind; /* -1: none in flight */
+	uint64_t os, pumped, read;
+} g_probe = { -1, 0, 0, 0 };
+#define LAT_N 64
+static uint32_t g_lat[4][LAT_N]; /* microseconds per stage, and in all */
+static int g_nlat;
+
+static int lat_on(void)
+{
+	if (g_lat_on < 0) {
+		const char *e = getenv("XIV_INPUTLOG");
+
+		g_lat_on = e && strcmp(e, "0");
+	}
+	return g_lat_on;
+}
+
+/* under the lock */
+static void probe_start(const SDL_Event *e, int kind)
+{
+	if (!lat_on() || g_probe.kind >= 0)
+		return;
+	uint64_t now = rt_monotonic_ns(), sdl_now = SDL_GetTicksNS();
+	uint64_t at = e->common.timestamp;
+	uint64_t queued = at && at <= sdl_now ? sdl_now - at : 0;
+
+	g_probe.kind = kind;
+	g_probe.os = now - queued;
+	g_probe.pumped = now;
+	g_probe.read = 0;
+}
+
+/* under the lock */
+static void probe_read(int kind)
+{
+	if (g_probe.kind == kind && !g_probe.read)
+		g_probe.read = rt_monotonic_ns();
+}
+
+void input_read(int kind)
+{
+	if (!lat_on())
+		return;
+	lock();
+	probe_read(kind);
+	unlock();
+}
+
+static int cmp_u32(const void *a, const void *b)
+{
+	uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+
+	return x < y ? -1 : x > y;
+}
+
+void input_presented(void)
+{
+	if (!lat_on())
+		return;
+	lock();
+	if (g_probe.kind < 0 || !g_probe.read) {
+		unlock();
+		return;
+	}
+	uint64_t now = rt_monotonic_ns();
+	uint64_t t[4] = { g_probe.pumped - g_probe.os,
+			  g_probe.read - g_probe.pumped, now - g_probe.read,
+			  now - g_probe.os };
+
+	for (int i = 0; i < 4; ++i)
+		g_lat[i][g_nlat] = (uint32_t)(t[i] / 1000u);
+	g_probe.kind = -1;
+	if (++g_nlat == LAT_N) {
+		static const char *name[4] = { "os to pump", "pump to read",
+					       "read to present", "in all" };
+		char line[400];
+		int at = 0;
+
+		for (int i = 0; i < 4; ++i) {
+			qsort(g_lat[i], LAT_N, sizeof(uint32_t), cmp_u32);
+			at += snprintf(line + at, sizeof(line) - (size_t)at,
+				       "%s%s p50 %.1f p95 %.1f max %.1f",
+				       i ? ", " : "", name[i],
+				       g_lat[i][LAT_N / 2] / 1e3,
+				       g_lat[i][LAT_N * 95 / 100] / 1e3,
+				       g_lat[i][LAT_N - 1] / 1e3);
+		}
+		g_nlat = 0;
+		unlock();
+		rt_log("[input] latency ms over %d inputs: %s\n", LAT_N, line);
+		return;
+	}
+	unlock();
+}
+
 /* under the lock */
 static void push(int kind, uint32_t ofs, uint32_t data)
 {
@@ -269,6 +371,8 @@ void input_sdl_event(const void *ev)
 	default:
 		break;
 	}
+	if (kind >= 0)
+		probe_start(e, kind);
 	void (*notify)(int) = kind >= 0 ? g_ring[kind].notify : NULL;
 	unlock();
 	if (notify)
@@ -295,6 +399,7 @@ void input_keyboard(uint8_t state[256])
 {
 	lock();
 	memcpy(state, g_keys, 256);
+	probe_read(INPUT_KEYBOARD);
 	unlock();
 }
 
@@ -306,6 +411,7 @@ void input_mouse(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t buttons[8],
 	memcpy(buttons, g_buttons, 8);
 	if (reset)
 		g_dx = g_dy = g_dz = 0;
+	probe_read(INPUT_MOUSE);
 	unlock();
 }
 
@@ -328,6 +434,8 @@ unsigned input_events(int kind, uint32_t *cursor, InputEvent *out, unsigned max,
 	unsigned n = 0;
 	while (*cursor != head && n < max)
 		out[n++] = g_ring[kind].ev[(*cursor)++ % RING];
+	if (n)
+		probe_read(kind);
 	unlock();
 	return n;
 }
