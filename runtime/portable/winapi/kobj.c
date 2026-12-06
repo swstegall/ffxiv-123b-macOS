@@ -40,8 +40,11 @@ static struct {
 	volatile uint32_t gen, sleepers;
 } g_wait[WAIT_WORDS];
 static volatile uint32_t g_next_wslot;
-/* XIV_KWAIT_PEROBJECT=1: single-object waits on their own word (off: everything on the epoch, which
- * every signal advances; wakes still only when someone sleeps on it) */
+/*
+ * XIV_KWAIT_PEROBJECT=0 puts every wait on the epoch. Each signal then
+ * wakes every sleeping thread, which costs the main thread a tenth or more
+ * of its frame rate on four cores.
+ */
 static int g_per_object = -1;
 
 static void wake_slot(uint32_t ws)
@@ -298,10 +301,29 @@ static void take(KObject *o, uint32_t tid)
 	}
 }
 
+static uint32_t wait_any(const uint32_t *handles, uint32_t n, int all,
+			 uint32_t ms, int poked);
+
 uint32_t k_wait(const uint32_t *handles, uint32_t n, int all, uint32_t ms)
 {
-	if (g_per_object < 0)
-		g_per_object = getenv("XIV_KWAIT_PEROBJECT") != NULL;
+	return wait_any(handles, n, all, ms, 0);
+}
+
+uint32_t k_wait_poked(const uint32_t *handles, uint32_t n, int all,
+		      uint32_t ms)
+{
+	return wait_any(handles, n, all, ms, 1);
+}
+
+static uint32_t wait_any(const uint32_t *handles, uint32_t n, int all,
+			 uint32_t ms, int poked)
+{
+	if (g_per_object < 0) {
+		const char *e = getenv("XIV_KWAIT_PEROBJECT");
+
+		g_per_object = !e || strcmp(e, "0");
+	}
+	int own = n == 1 && g_per_object && !poked;
 	uint32_t tid = plat_thread_id();
 	uint64_t deadline =
 		ms == ~0u ? ~0ull : rt_monotonic_ns() + (uint64_t)ms * 1000000u;
@@ -336,13 +358,10 @@ uint32_t k_wait(const uint32_t *handles, uint32_t n, int all, uint32_t ms)
 			return all ? K_WAIT_OBJECT_0 : K_WAIT_OBJECT_0 + first;
 		}
 		/* one object: its own word; several: the epoch every signal advances */
-		volatile uint32_t *word = (n == 1 && g_per_object) ?
-						  &g_wait[objs[0]->wslot].gen :
-						  &g_epoch;
-		volatile uint32_t *sleepers =
-			(n == 1 && g_per_object) ?
-				&g_wait[objs[0]->wslot].sleepers :
-				&g_epoch_sleepers;
+		uint32_t ws = objs[0]->wslot;
+		volatile uint32_t *word = own ? &g_wait[ws].gen : &g_epoch;
+		volatile uint32_t *sleepers = own ? &g_wait[ws].sleepers :
+						    &g_epoch_sleepers;
 		uint32_t e = __atomic_load_n(word, __ATOMIC_SEQ_CST);
 		unlock();
 		if (ms == 0)

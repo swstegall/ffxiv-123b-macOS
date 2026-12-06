@@ -1843,7 +1843,7 @@ static void sh_MsgWaitForMultipleObjects(Guest *g)
 					 (uint32_t)(deadline - now < 10 ?
 							    deadline - now :
 							    10);
-		uint32_t r = n ? k_wait(hs, n, all != 0, slice) :
+		uint32_t r = n ? k_wait_poked(hs, n, all != 0, slice) :
 				 K_WAIT_TIMEOUT;
 		if (!n && slice) {
 			gt_unlock();
