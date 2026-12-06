@@ -202,6 +202,9 @@ def main():
     boot = os.path.join(ROOT, 'build', 'FINAL FANTASY XIV.app', 'Contents', 'MacOS', 'xivboot')
     if not os.path.exists(boot):
         boot = os.path.join(ROOT, 'build', 'xivboot')
+    if sys.platform == 'win32':
+        boot += '.exe'
+        sys.exit(subprocess.call([boot, exe, a.game] + a.rest, env=env))
     os.execve(boot, ['xivboot', exe, a.game] + a.rest, env)
 
 

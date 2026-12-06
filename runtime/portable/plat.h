@@ -29,6 +29,8 @@ void plat_decommit(void *p, size_t size);
 uint32_t plat_thread_id(void);
 int plat_thread_start(void (*fn)(void *), void *arg);
 void plat_sleep_ms(uint32_t ms);
+/* Well under a millisecond off, unlike Windows' Sleep (15.6 ms steps). */
+void plat_sleep_ns(uint64_t ns);
 void plat_yield(void);
 
 /*
@@ -110,6 +112,9 @@ typedef struct PlatTime {
 void plat_split_time(uint64_t ms_since_1970, int local, PlatTime *t);
 int32_t
 plat_utc_bias_minutes(void); /* UTC = local + bias, as Win32 counts it */
+
+/* Sets an environment variable for this process. */
+void plat_setenv(const char *name, const char *value);
 
 /* The host's logical processors. */
 unsigned plat_cpu_count(void);

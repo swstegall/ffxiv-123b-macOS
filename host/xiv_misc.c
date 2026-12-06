@@ -108,6 +108,16 @@ static void sh_VerQueryValue(Guest *g)
  * old name, FFXIV1_0, is moved here once, and a link keeps the old path
  * working for anything that saved it.
  */
+#if defined(_WIN32)
+/* Windows: %LOCALAPPDATA%, as the launcher (gamecfg.rs) uses. */
+void xiv_data_root(char *out, size_t n)
+{
+	const char *appdata = getenv("LOCALAPPDATA");
+
+	snprintf(out, n, "%s\\xiv-on-anything", appdata ? appdata : ".");
+	plat_mkdir(out);
+}
+#else
 void xiv_data_root(char *out, size_t n)
 {
 	const char *home = getenv("HOME");
@@ -132,6 +142,7 @@ void xiv_data_root(char *out, size_t n)
 		symlink("xiv-on-anything", old);
 	plat_mkdir(out);
 }
+#endif
 
 void xiv_set_documents(const char *host_dir)
 {

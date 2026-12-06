@@ -962,14 +962,9 @@ static int paced_sleep(uint32_t ret)
 				 until = g_paced_woke + g_pace_ns;
 			int held = gt_release();
 			if (g_paced_woke && until > now &&
-			    until - now <= g_pace_ns) {
-				struct timespec t = {
-					(time_t)((until - now) / 1000000000u),
-					(long)((until - now) % 1000000000u)
-				};
-				while (nanosleep(&t, &t) != 0)
-					;
-			} else
+			    until - now <= g_pace_ns)
+				plat_sleep_ns(until - now);
+			else
 				plat_yield();
 			uint64_t woke = rt_monotonic_ns();
 			tick_log(g_paced_woke ? woke - g_paced_woke : 0);

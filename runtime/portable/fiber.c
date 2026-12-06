@@ -17,7 +17,12 @@
  */
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 
 #include "gthread.h"
 #include "gwin.h"
@@ -55,7 +60,13 @@ void fiber_swap(void **save, void *load);
 #else
 #define ASM_NAME(n) #n
 #endif
-#if defined(__aarch64__)
+#if defined(_WIN32)
+/*
+ * Windows: each fiber is a host fiber, and sp holds its handle. A
+ * hand-made stack switch would leave the TEB's stack bounds behind, and
+ * stack probes and exception dispatch check them.
+ */
+#elif defined(__aarch64__)
 #define FRAME_SIZE 160
 __asm__(".text\n.p2align 2\n.globl " ASM_NAME(fiber_swap) "\n" ASM_NAME(
 	fiber_swap) ":\n"
@@ -98,7 +109,24 @@ __asm__(".text\n.p2align 4\n.globl " ASM_NAME(fiber_swap) "\n" ASM_NAME(
 #else
 #error "fiber_swap: no version for this CPU"
 #endif
+#if defined(_WIN32)
+void xiv_fiber_entry(Fiber *f);
+
+static void WINAPI host_fiber_entry(void *p)
+{
+	xiv_fiber_entry(p);
+}
+
+void fiber_swap(void **save, void *load)
+{
+	if (!IsThreadAFiber())
+		ConvertThreadToFiberEx(NULL, FIBER_FLAG_FLOAT_SWITCH);
+	*save = GetCurrentFiber();
+	SwitchToFiber(load);
+}
+#else
 void fiber_trampoline(void);
+#endif
 
 static Fiber *g_fibers[MAX_FIBERS];
 
@@ -156,6 +184,11 @@ void xiv_fiber_entry(Fiber *f)
 /* the host stack a new fiber starts on: fiber_swap's frame, resuming in fiber_trampoline */
 static void *first_frame(Fiber *f)
 {
+#if defined(_WIN32)
+	f->stack = CreateFiberEx(64u << 10, HOST_STACK,
+				 FIBER_FLAG_FLOAT_SWITCH, host_fiber_entry, f);
+	return f->stack;
+#else
 	f->stack = mmap(NULL, HOST_STACK, PROT_READ | PROT_WRITE,
 			MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (f->stack == MAP_FAILED) {
@@ -180,6 +213,7 @@ static void *first_frame(Fiber *f)
 	frame[6] = (uint64_t)(uintptr_t)fiber_trampoline; /* return address */
 #endif
 	return frame;
+#endif
 }
 
 /* ConvertThreadToFiber(param) / ConvertThreadToFiberEx(param, flags) */
@@ -297,7 +331,11 @@ static void sh_DeleteFiber(Guest *g)
 {
 	Fiber *f = fiber(ARG(0));
 	if (f && !f->running && f->stack) {
+#if defined(_WIN32)
+		DeleteFiber(f->stack);
+#else
 		munmap(f->stack, HOST_STACK);
+#endif
 		f->stack = NULL;
 		f->started =
 			0; /* the object stays valid for the game's reads */

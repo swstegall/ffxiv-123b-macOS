@@ -135,6 +135,15 @@ int plat_thread_start(void (*fn)(void *), void *arg)
 	return 1;
 }
 
+void plat_sleep_ns(uint64_t ns)
+{
+	struct timespec t = { (time_t)(ns / 1000000000u),
+			      (long)(ns % 1000000000u) };
+
+	while (nanosleep(&t, &t) != 0 && errno == EINTR) {
+	}
+}
+
 void plat_sleep_ms(uint32_t ms)
 {
 	if (ms == ~0u) {
@@ -485,6 +494,11 @@ void plat_dir_close(PlatDir *d)
 {
 	closedir(d->d);
 	free(d);
+}
+
+void plat_setenv(const char *name, const char *value)
+{
+	setenv(name, value, 1);
 }
 
 unsigned plat_cpu_count(void)

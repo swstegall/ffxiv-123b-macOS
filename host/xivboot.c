@@ -21,7 +21,12 @@
 #endif
 #include <signal.h>
 #include <stdlib.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -100,7 +105,12 @@ static void fit_config_size(void)
 		{
 			char size[32];
 			snprintf(size, sizeof size, "%dx%d", w, h);
+#if defined(_WIN32)
+			if (!getenv("XIV_CONFIG_SIZE"))
+				_putenv_s("XIV_CONFIG_SIZE", size);
+#else
 			setenv("XIV_CONFIG_SIZE", size, 0);
+#endif
 		}
 	}
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -249,6 +259,32 @@ void xivboot_set_fps_cap(int fps)
  */
 void (*xivboot_main_hook)(void);
 
+#if defined(_WIN32)
+static BOOL WINAPI quit_console(DWORD type)
+{
+	fprintf(stderr, "[recomp] quit: console event %lu\n",
+		(unsigned long)type);
+	_Exit(0);
+}
+
+/* A crash no handler took: where it happened, as an offset into the exe. */
+static LONG WINAPI crash_report(EXCEPTION_POINTERS *e)
+{
+	EXCEPTION_RECORD *r = e->ExceptionRecord;
+	uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+
+	fprintf(stderr,
+		"[recomp] crash %08lx at exe+%llx (rip %p), data %p, thread %lu\n",
+		(unsigned long)r->ExceptionCode,
+		(unsigned long long)(e->ContextRecord->Rip - base),
+		(void *)e->ContextRecord->Rip,
+		r->NumberParameters > 1 ?
+			(void *)r->ExceptionInformation[1] : NULL,
+		(unsigned long)GetCurrentThreadId());
+	fflush(stderr);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
 static void quit_signal(int sig, siginfo_t *info, void *ctx)
 {
 	char path[1024] = "";
@@ -263,6 +299,7 @@ static void quit_signal(int sig, siginfo_t *info, void *ctx)
 	(void)ctx;
 	_Exit(0);
 }
+#endif
 
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
 /* mac_signin.m: opened from Finder, finds the game folder and signs in */
@@ -467,6 +504,10 @@ int main(int argc, char **argv)
 	 * the signal and who sent it.
 	 */
 	SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#if defined(_WIN32)
+	SetConsoleCtrlHandler(quit_console, TRUE);
+	SetUnhandledExceptionFilter(crash_report);
+#else
 	{
 		struct sigaction sa;
 		memset(&sa, 0, sizeof sa);
@@ -476,6 +517,7 @@ int main(int argc, char **argv)
 		sigaction(SIGTERM, &sa, NULL);
 		sigaction(SIGHUP, &sa, NULL);
 	}
+#endif
 	/*
 	 * SDL's HIDAPI pads re-list every HID device on this thread while
 	 * holding the joystick lock. Opening one can block in IOKit for good.

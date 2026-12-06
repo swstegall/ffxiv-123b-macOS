@@ -22,11 +22,9 @@
  *
  * Off unless XIV_PROBE is set. Binds 127.0.0.1 only.
  */
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
-#include <netinet/in.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -34,11 +32,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include "funcs.h"
+#include "sockcompat.h"
 #include "gwin.h"
+#include "plat.h"
 #include "runtime.h"
 
 /* autoinput.c */
@@ -1493,7 +1491,7 @@ static void serve(int fd)
 	req[n] = 0;
 	char method[8] = "", path[4096] = "";
 	if (sscanf(req, "%7s %4095s", method, path) != 2) {
-		close(fd);
+		sock_close(fd);
 		return;
 	}
 	char *q = strchr(path, '?');
@@ -1526,15 +1524,17 @@ static void serve(int fd)
 		code = 404, sb_printf(&s, "{\"error\":\"not found\"}");
 	reply(fd, code, s.p ? s.p : "", s.n);
 	free(s.p);
-	close(fd);
+	sock_close(fd);
 }
 
 static void *server(void *arg)
 {
 	int port = (int)(intptr_t)arg;
+	sock_startup();
 	int ls = socket(AF_INET, SOCK_STREAM, 0);
 	int one = 1;
-	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+	setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, (const void *)&one,
+		   sizeof one);
 	struct sockaddr_in a;
 	memset(&a, 0, sizeof a);
 	a.sin_family = AF_INET;
@@ -1543,7 +1543,7 @@ static void *server(void *arg)
 	if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 16)) {
 		rt_log("[probe] cannot listen on 127.0.0.1:%d: %s\n", port,
 		       strerror(errno));
-		close(ls);
+		sock_close(ls);
 		return NULL;
 	}
 	rt_log("[probe] listening on 127.0.0.1:%d (autopilot timeline %s)\n",
@@ -1552,13 +1552,12 @@ static void *server(void *arg)
 		int fd = accept(ls, NULL, NULL);
 		if (fd < 0)
 			continue;
-		struct timeval tv = { 5, 0 };
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+		sock_recv_timeout(fd, 5);
 		pthread_t t;
 		/* a thread per request: /events may long-poll */
 		if (pthread_create(&t, NULL, (void *(*)(void *))(void *)serve,
 				   (void *)(intptr_t)fd))
-			close(fd);
+			sock_close(fd);
 		else
 			pthread_detach(t);
 	}
@@ -1584,7 +1583,7 @@ void xiv_probe_init(void)
 		FILE *f = fopen(g_script, "w");
 		if (f)
 			fclose(f);
-		setenv("XIV_INPUT_SCRIPT", g_script, 1);
+		plat_setenv("XIV_INPUT_SCRIPT", g_script);
 	}
 	trace_default();
 	for (int i = 0; i < LB_COUNT; ++i)
