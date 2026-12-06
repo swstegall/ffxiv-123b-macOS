@@ -35,7 +35,8 @@ static const char *const kNoLock[] = {
 	"GetCurrentThread", "GetCurrentProcess", "GetCurrentProcessId",
 	"timeGetTime", "QueryPerformanceCounter", "QueryPerformanceFrequency",
 	"GetTickCount", "GetSystemTimeAsFileTime", "SwitchToThread", "Sleep",
-	"D3DPERF_BeginEvent", "D3DPERF_EndEvent",
+	"D3DPERF_BeginEvent", "D3DPERF_EndEvent", "EncodePointer",
+	"DecodePointer",
 	/* the guest heap locks itself (gwin.c) */
 	"HeapAlloc", "HeapFree", "HeapReAlloc", "HeapSize",
 	/* kernel objects: kobj.c locks itself, and lets go of the guest lock only if held */
@@ -59,7 +60,13 @@ static const char *const kNoLock[] = {
 	"IDirect3DDevice9::DrawPrimitive", "IDirect3DDevice9::SetIndices",
 	"IDirect3DDevice9::SetRenderState", "IDirect3DDevice9::SetVertexShader",
 	"IDirect3DDevice9::SetPixelShader", "IDirect3DDevice9::SetScissorRect",
-	"IDirect3DDevice9::SetViewport", "IDirect3DDevice9::SetFVF", NULL
+	"IDirect3DDevice9::SetViewport", "IDirect3DDevice9::SetFVF",
+	"IDirect3DDevice9::DrawPrimitiveUP",
+	"IDirect3DDevice9::SetRenderTarget",
+	"IDirect3DDevice9::SetDepthStencilSurface",
+	"IDirect3DDevice9::BeginScene", "IDirect3DDevice9::EndScene",
+	"IDirect3DVertexBuffer9::Lock", "IDirect3DVertexBuffer9::Unlock",
+	"IDirect3DIndexBuffer9::Lock", "IDirect3DIndexBuffer9::Unlock", NULL
 };
 
 static int g_lockcount = -1;
