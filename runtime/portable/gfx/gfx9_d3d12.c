@@ -1640,9 +1640,9 @@ static void build_variant(Variant *v, ID3DBlob *code)
 }
 
 /*
- * Compile workers. A new variant compiles in the background and its draws
- * are skipped until it is ready: a missing effect for a few frames rather
- * than a frozen game.
+ * Compile workers. A new variant is read from the disk cache or compiled
+ * in the background, and its draws are skipped until it is ready: a
+ * missing effect for a frame or two rather than a frozen game.
  */
 static SRWLOCK g_job_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_job_cv = CONDITION_VARIABLE_INIT;
@@ -1672,7 +1672,7 @@ static DWORD WINAPI compile_worker(void *arg)
 		if (!g_jobs)
 			g_jobs_tail = &g_jobs;
 		ReleaseSRWLockExclusive(&g_job_lock);
-		build_variant(v, NULL);
+		build_variant(v, blob_load(v->ckey));
 		AcquireSRWLockExclusive(&g_job_lock);
 		int orphan = v->orphan;
 
@@ -1711,7 +1711,7 @@ static void job_push(Variant *v)
 				CloseHandle(h), g_workers++;
 		}
 		if (!g_workers) {
-			build_variant(v, NULL);
+			build_variant(v, blob_load(v->ckey));
 			free(v->src), v->src = NULL;
 			return;
 		}
@@ -1769,11 +1769,9 @@ static Variant *variant(G9Shader *s, const SmOpts *o)
 			fclose(f);
 		}
 	}
-	ID3DBlob *code = blob_load(v->ckey);
-
-	if (code || g_sync_compile) {
+	if (g_sync_compile) {
 		v->src = src, v->len = len;
-		build_variant(v, code);
+		build_variant(v, blob_load(v->ckey));
 		free(v->src), v->src = NULL;
 		return v->state == V_READY ? v : NULL;
 	}
