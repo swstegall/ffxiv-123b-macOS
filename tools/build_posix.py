@@ -300,6 +300,10 @@ def compile_stale(sources, objdir, extra=(), gen_flags=None):
     # objects built with other flags (a moved guest base, PGO) are stale whatever their age
     stamp = os.path.join(ROOT, objdir, '.flags')
     sig = repr((CFLAGS, list(extra), gen_flags or GEN_FLAGS))
+    # a new profile changes no flag, so it goes in by content
+    for f in list(extra) + list(gen_flags or GEN_FLAGS):
+        if f.startswith('-fprofile-use=') and os.path.exists(f[len('-fprofile-use='):]):
+            sig += ' ' + sha256(f[len('-fprofile-use='):])
     if not os.path.exists(stamp) or open(stamp).read() != sig:
         headers = float('inf')
     objs, jobs = [], []
