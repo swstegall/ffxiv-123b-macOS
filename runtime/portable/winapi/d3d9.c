@@ -1019,6 +1019,55 @@ static void debug_shot(G9Tex *bb, uint32_t w, uint32_t h)
 			free(q);
 		}
 	}
+	/*
+	 * XIV_SHOT_BURST=n: once <XIV_SHOT>.go exists, the next n frames back
+	 * to back, as raw BGRA (<XIV_SHOT>.burst.NNN.raw, w and h first). The
+	 * trigger file is deleted, so it can be armed again.
+	 */
+	{
+		static int burst = -1, left, nb;
+		static char go[512];
+
+		if (burst < 0) {
+			burst = getenv("XIV_SHOT_BURST") ?
+					atoi(getenv("XIV_SHOT_BURST")) :
+					0;
+			snprintf(go, sizeof(go), "%s.go", path);
+		}
+		if (burst > 0 && *path && bb && !left &&
+		    g_dev.frames % 15 == 0) {
+			FILE *t = fopen(go, "rb");
+
+			if (t) {
+				fclose(t);
+				remove(go);
+				left = burst;
+				rt_log("[shot] burst from frame %llu\n",
+				       (unsigned long long)g_dev.frames);
+			}
+		}
+		if (left && bb) {
+			uint8_t *q = (uint8_t *)malloc((size_t)w * h * 4);
+			char name[600];
+
+			g9_tex_read(bb, 0, 0, q, w * 4);
+			rt_log("[shot] burst %03d\n", nb);
+			snprintf(name, sizeof(name), "%s.burst.%03d.raw", path,
+				 nb++);
+			FILE *f = fopen(name, "wb");
+
+			if (f) {
+				fwrite(&w, 4, 1, f);
+				fwrite(&h, 4, 1, f);
+				fwrite(q, 4, (size_t)w * h, f);
+				fclose(f);
+			}
+			free(q);
+			if (!--left)
+				rt_log("[shot] burst of %d frames written\n",
+				       burst);
+		}
+	}
 	if (!*path || !bb || done)
 		return;
 	if (at_ns ? rt_monotonic_ns() - t0 < at_ns : g_dev.frames != at)
