@@ -535,9 +535,11 @@ ABI_CLOBBER = 1 | 2 | 4 | REG_ESP | REG_XMM  # what any callee may change (MSVC:
 ABI_READ = 1 | 2 | 4 | REG_ESP     # what an unknown callee may take
 
 
-def regs_store(mask, flags):
-    """A call's or a return's stores of the registers in mask (esp and the direction flag always)."""
-    mask |= REG_ESP
+def regs_store(mask, flags, sp=True):
+    """A call's or a return's stores of the registers in mask (esp, unless sp is false, and the
+    direction flag always)."""
+    if sp:
+        mask |= REG_ESP
     s = ' '.join('g->%s = %s;' % (n, n) for b, n in enumerate(REG_NAMES) if mask >> b & 1)
     s += ' g->df = (uint8_t)df;'
     if flags:
@@ -545,10 +547,40 @@ def regs_store(mask, flags):
     return s
 
 
-def regs_load(mask):
-    mask |= REG_ESP
+def regs_load(mask, sp=True):
+    if sp:
+        mask |= REG_ESP
     return (' '.join('%s = g->%s;' % (n, n) for b, n in enumerate(REG_NAMES) if mask >> b & 1) +
             ' cf = g->cf; pf = g->pf; af = g->af; zf = g->zf; sf = g->sf; of = g->of; df = g->df;')
+
+
+# RECOMP_FASTCALL=1: direct calls pass esp, ecx and edx in host registers and
+# get eax and esp back in one 64-bit value, instead of through Guest. Each
+# function's translation becomes f_X_r; f_X stays, a wrapper with the usual
+# Guest-only interface for the dispatch table, threads and indirect calls.
+REG_EAX, REG_ECX, REG_EDX = 1, 2, 4
+FAST_ARGS = REG_ESP | REG_ECX | REG_EDX
+
+
+def fast_function(lines, fn):
+    """A translated function's lines as fn_r, plus the fn wrapper."""
+    if lines[0] != 'void %s(Guest* RT_RESTRICT g)' % fn:
+        raise SystemExit('RECOMP_FASTCALL: unexpected translation header for %s' % fn)
+    out = ['uint64_t %s_r(Guest* RT_RESTRICT g, uint32_t esp_a, uint32_t ecx_a, uint32_t edx_a)' % fn]
+    loaded = False
+    for ln in lines[1:]:
+        if isinstance(ln, str):
+            # what is left returns after a tail call or a host call, with Guest up to date
+            ln = re.sub(r'\breturn;', 'return RT_PACK(g->esp, g->eax);', ln)
+        out.append(ln)
+        if not loaded and isinstance(ln, str) and ln.lstrip().startswith('REGS_LOAD;'):
+            out.append('    esp = esp_a; ecx = ecx_a; edx = edx_a;')
+            loaded = True
+    if not loaded:
+        raise SystemExit('RECOMP_FASTCALL: no REGS_LOAD at the start of %s' % fn)
+    return out + ['', 'void %s(Guest* RT_RESTRICT g)' % fn, '{',
+                  '    uint64_t r_ = %s_r(g, g->esp, g->ecx, g->edx);' % fn,
+                  '    g->eax = (uint32_t)r_;', '    g->esp = (uint32_t)(r_ >> 32);', '}']
 
 
 def register_liveness(reginfo):
@@ -869,8 +901,31 @@ def main():
         return re.sub(r'g->xmm\[([0-7])\] = xl\1; | xl([0-7]) = g->xmm\[\2\];',
                       lambda m: m.group(0) if mask >> (8 + int(m.group(1) or m.group(2))) & 1 else '', text)
 
+    fast = set()
+    if os.environ.get('RECOMP_FASTCALL') and not bisect and not regs_bisect:
+        fast = {e for e in done if e not in prog.wraps and e not in patched}
+    tail_re = re.compile(r'\{ REGS_STORE; %s([0-9a-f]{8})\(g\); return; \}' % re.escape(prog.prefix))
+
+    def fast_tail(mm):
+        """A tail jump into a fast function: a host tail call."""
+        t = int(mm.group(1), 16)
+        if t not in fast:
+            return mm.group(0)
+        return '{ REGS_STORE; return %s%08x_r(g, esp, ecx, edx); }' % (prog.prefix, t)
+
     def call_regs(mm):
         xs, t, mid, xl = mm.group(1), int(mm.group(2), 16), mm.group(3), mm.group(4)
+        if t in fast:
+            fn = '%s%08x' % (prog.prefix, t)
+            mid = mid.replace(fn + '(g);', 'uint64_t r_ = %s_r(g, esp, ecx, edx);' % fn)
+            back = ' esp = (uint32_t)(r_ >> 32);'
+            if t not in regs_in:
+                return xs + store_for(t) + mid + 'REGS_LOAD;' + back + ' eax = (uint32_t)r_;' + xl
+            mod = regs_mod[t]
+            if mod & REG_EAX:
+                back += ' eax = (uint32_t)r_;'
+            return (xmm_only(xs, regs_in[t]) + regs_store(regs_in[t] & ~FAST_ARGS, t in flags_in, sp=False) + mid +
+                    regs_load(mod & ~(REG_ESP | REG_EAX), sp=False) + back + xmm_only(xl, mod))
         full = xs + store_for(t) + mid + 'REGS_LOAD;' + xl
         if t not in regs_in:
             return full
@@ -881,7 +936,10 @@ def main():
         return part
     for e in done:
         if e in regs_mod:
-            ret = regs_store(regs_ret[e], e in flags_out)
+            if e in fast:
+                ret = regs_store(regs_ret[e] & ~(REG_EAX | REG_ESP), e in flags_out, sp=False)
+            else:
+                ret = regs_store(regs_ret[e], e in flags_out)
             if regs_bisect:
                 ret = 'if (RT_REGCUT(0x%08x)) { %s } else { %s }' % (
                     e, ret, 'REGS_STORE;' if e in flags_out else 'REGS_STORE_NOFLAGS;')
@@ -891,8 +949,20 @@ def main():
 
         def ret_regs(mm, ret=ret, keep=keep):
             return xmm_only(mm.group(1), keep) + ret
-        done[e] = [ret_re.sub(ret_regs, to_re.sub(to_store, call_re.sub(call_regs, ln)))
+        if e in fast:
+            def tails(ln):
+                # x87 code puts X87_STORE_CALL between the stores and the return
+                ln = re.sub(r'(REGS_STORE_RET;[^{}]*?)\breturn;', r'\1return RT_PACK(esp, eax);', ln)
+                return tail_re.sub(fast_tail, ln)
+        else:
+            def tails(ln):
+                return ln
+        done[e] = [ret_re.sub(ret_regs, to_re.sub(to_store, call_re.sub(call_regs, tails(ln))))
                    if isinstance(ln, str) else ln for ln in done[e]]
+        if e in fast:
+            done[e] = fast_function(done[e], '%s%08x' % (prog.prefix, e))
+    if fast:
+        print('fast calls: %d of %d functions' % (len(fast), len(done)), file=sys.stderr)
 
     os.makedirs(args.out, exist_ok=True)
     entries = sorted(done)
@@ -907,8 +977,13 @@ def main():
                 'uint32_t xi_get_error(void);\nvoid xi_set_error(uint32_t e);\nuint32_t xi_wait1(uint32_t h, uint32_t ms);\n'
                 'uint32_t xi_set_event(uint32_t h, int state);\nuint32_t xi_release_semaphore(uint32_t h, uint32_t n, uint32_t prev);\n'
                 '#define XI_P(a) ((volatile uint32_t*)GUEST_PTR(a))\n\n')
+        if fast:
+            f.write('/* a fast function\'s result: esp, then eax (RECOMP_FASTCALL) */\n'
+                    '#define RT_PACK(s, a) (((uint64_t)(uint32_t)(s) << 32) | (uint32_t)(a))\n')
         for e in entries:
             f.write('void %s%08x(Guest* g);\n' % (prog.prefix, e))
+            if e in fast:
+                f.write('uint64_t %s%08x_r(Guest* g, uint32_t esp, uint32_t ecx, uint32_t edx);\n' % (prog.prefix, e))
         for name in sorted(prog.hooks.values()):
             f.write('extern GuestFn rt_hook_%s;\n' % name)
         for e, name in sorted(prog.wraps.items()):
