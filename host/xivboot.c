@@ -281,6 +281,25 @@ static LONG WINAPI crash_report(EXCEPTION_POINTERS *e)
 		r->NumberParameters > 1 ?
 			(void *)r->ExceptionInformation[1] : NULL,
 		(unsigned long)GetCurrentThreadId());
+	/* The callers as exe offsets. Each translated function is a frame. */
+	CONTEXT c = *e->ContextRecord;
+	fprintf(stderr, "[recomp] host stack:");
+	for (int i = 0; i < 16 && c.Rip; i++) {
+		DWORD64 img;
+		PRUNTIME_FUNCTION fn;
+		void *data;
+		DWORD64 frame;
+
+		fn = RtlLookupFunctionEntry(c.Rip, &img, NULL);
+		if (!fn)
+			break;
+		RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, c.Rip, fn, &c, &data,
+				 &frame, NULL);
+		if (c.Rip >= base && c.Rip < base + 0x10000000)
+			fprintf(stderr, " exe+%llx",
+				(unsigned long long)(c.Rip - base));
+	}
+	fprintf(stderr, "\n");
 	fflush(stderr);
 	return EXCEPTION_CONTINUE_SEARCH;
 }
