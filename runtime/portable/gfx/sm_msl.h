@@ -82,6 +82,11 @@ typedef struct SmOpts {
 	uint16_t depth_mask; /* pixel: samplers bound to depth textures read as values (INTZ, DF24) */
 	uint8_t no_depth_out; /* pixel: no depth buffer is bound, so oDepth goes nowhere (D3D9 drops it;
                            * Metal refuses a pipeline whose shader writes depth with no attachment) */
+	/*
+	 * Per sampler s#: channels (bit 0 r to bit 3 a) the texture's
+	 * format lacks, read as 1 as D3D9 does. sm_hlsl.c only.
+	 */
+	uint8_t tex_one[16];
 } SmOpts;
 
 /* The auxiliary values both stages read (buffer SM_BUF_AUX). */
