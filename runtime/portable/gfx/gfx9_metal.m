@@ -3004,7 +3004,7 @@ static void pace_update(void)
 		 * tells the game's limiter to wait longer still.
 		 */
 		else if (frames >= 4 && misses * 10 > frames &&
-			 k < (uint32_t)fmax(1.0, floor(hz / 30.0))) {
+			 k < (uint32_t)fmax(1.0, floor(hz / 30.0 + 0.1))) {
 			if (probed_from && now - probed_from < 1.5)
 				probe_wait = fmin(probe_wait * 2, 64);
 			probed_from = 0;
