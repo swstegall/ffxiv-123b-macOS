@@ -342,6 +342,20 @@ def sha256(path):
     return h.hexdigest()
 
 
+def reloc_flags(exe):
+    """Returns -DRT_NO_RELOC for an exe without a relocation table.
+
+    Such an image only loads at its preferred base, so the translation's
+    `address + RD` becomes a constant. Otherwise RD is a global, reloaded
+    after every guest store, since a store through char * may change it.
+    """
+    with open(exe, 'rb') as f:
+        head = f.read(4096)
+    pe = int.from_bytes(head[0x3c:0x40], 'little')
+    chars = int.from_bytes(head[pe + 22:pe + 24], 'little')
+    return ['-DRT_NO_RELOC'] if chars & 1 else []  # RELOCS_STRIPPED
+
+
 def meta(exe, ghidra):
     head = glob.glob('/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless')
     if not head:
@@ -401,7 +415,8 @@ def xivboot(exe, run_it, extra, debug=False, opt='-O1', pgo=None, hosts=()):
         if not os.path.exists(prof):
             raise SystemExit('--pgo use: no profile (build/pgo/merged.profdata); run a --pgo gen build first')
         pgo_flags, gendir = ['-fprofile-use=' + prof, '-Wno-profile-instr-out-of-date', '-Wno-profile-instr-unprofiled'], 'build/xiv-pgouse/gen'
-    objs = compile_stale(gen, gendir, gen_flags=GEN_FLAGS + pgo_flags)
+    objs = compile_stale(gen, gendir,
+                         gen_flags=GEN_FLAGS + pgo_flags + reloc_flags(exe))
     sdl_build()
     gfx_cflags, gfx_libs = gfx_flags()
     objs += compile_stale(PORTABLE + HOST + ['host/xivboot.c'],
