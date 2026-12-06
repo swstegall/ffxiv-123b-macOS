@@ -487,6 +487,13 @@ void plat_dir_close(PlatDir *d)
 	free(d);
 }
 
+unsigned plat_cpu_count(void)
+{
+	long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+	return n > 0 ? (unsigned)n : 1;
+}
+
 /* --- time and memory ------------------------------------------------------------------------------- */
 void plat_split_time(uint64_t ms, int local, PlatTime *t)
 {

@@ -350,16 +350,12 @@ static void sh_FlsFree(Guest *g)
 	forward(g, "TlsFree");
 }
 
-static uint32_t cpu_mask(void)
-{
-	return (1u << (k32_cpus() ? k32_cpus() : 4)) - 1u;
-}
 static void sh_GetProcessAffinityMask(Guest *g)
 {
 	if (ARG(1))
-		wr32(ARG(1), cpu_mask());
+		wr32(ARG(1), k32_cpu_mask());
 	if (ARG(2))
-		wr32(ARG(2), cpu_mask());
+		wr32(ARG(2), k32_cpu_mask());
 	RET(1, 3);
 }
 static void sh_SetProcessAffinityMask(Guest *g)
@@ -368,7 +364,7 @@ static void sh_SetProcessAffinityMask(Guest *g)
 }
 static void sh_SetThreadAffinityMask(Guest *g)
 {
-	RET(cpu_mask(), 2);
+	RET(k32_cpu_mask(), 2);
 } /* the previous mask */
 static void sh_SetThreadIdealProcessor(Guest *g)
 {
@@ -425,7 +421,7 @@ static void sh_GetNativeSystemInfo(Guest *g)
  * cores GetSystemInfo reports (k32_cpus), one package. Entries are 24 bytes on a 32-bit process. */
 static void sh_GetLogicalProcessorInformation(Guest *g)
 {
-	uint32_t cpus = k32_cpus() ? k32_cpus() : 4, buf = ARG(0),
+	uint32_t cpus = k32_cpus(), buf = ARG(0),
 		 lenp = ARG(1), n = cpus + 1, need = 24 * n;
 	if (!buf || rd32(lenp) < need) {
 		wr32(lenp, need);
@@ -437,7 +433,7 @@ static void sh_GetLogicalProcessorInformation(Guest *g)
 		wr32(buf + 24 * i, 1u << i); /* ProcessorMask */
 		wr32(buf + 24 * i + 4, 0); /* RelationProcessorCore */
 	}
-	wr32(buf + 24 * cpus, (1u << cpus) - 1u);
+	wr32(buf + 24 * cpus, k32_cpu_mask());
 	wr32(buf + 24 * cpus + 4, 3); /* RelationProcessorPackage */
 	wr32(lenp, need);
 	RET(1, 2);

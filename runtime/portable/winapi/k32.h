@@ -40,6 +40,7 @@ void k32_set_command_line(const char *args);
 void k32_set_tick_base(uint32_t tick);
 /* XIV_CPUS when set, else 0 (each query its own default) */
 unsigned k32_cpus(void);
+uint32_t k32_cpu_mask(void); /* one bit per processor k32_cpus counts */
 /* Sleep calls returning to `ret` only yield (lifting a frame limiter) */
 void k32_skip_sleep_at(uint32_t ret);
 /* Sleep calls returning to `ret` sleep until one period after the last such call woke */

@@ -111,6 +111,9 @@ void plat_split_time(uint64_t ms_since_1970, int local, PlatTime *t);
 int32_t
 plat_utc_bias_minutes(void); /* UTC = local + bias, as Win32 counts it */
 
+/* The host's logical processors. */
+unsigned plat_cpu_count(void);
+
 /* Memory, as a 32-bit guest may be told. */
 void plat_memory(uint64_t *total, uint64_t *avail);
 

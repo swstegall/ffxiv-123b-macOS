@@ -9,6 +9,7 @@
 #include "gwin.h"
 #include "k32.h"
 #include "pe.h"
+#include "plat.h"
 #include "thunk.h"
 
 #define ERROR_FILE_NOT_FOUND 2u
@@ -81,16 +82,27 @@ static void sh_UnhandledExceptionFilter(Guest *g)
 	RET(1, 1); /* EXCEPTION_EXECUTE_HANDLER */
 }
 
-/* XIV_CPUS: the processor count every query reports, when set (0 otherwise: GetSystemInfo says 2,
- * the affinity masks and GetLogicalProcessorInformation 4, as the game ran best) */
+/*
+ * The processor count every query reports: the host's, or XIV_CPUS. At most
+ * 32, the bits in a 32-bit process's affinity mask.
+ */
 unsigned k32_cpus(void)
 {
-	static int n = -1;
-	if (n < 0) {
+	static unsigned n;
+
+	if (!n) {
 		const char *e = getenv("XIV_CPUS");
-		n = e && atoi(e) > 0 && atoi(e) <= 16 ? atoi(e) : 0;
+		unsigned c = e && atoi(e) > 0 ? (unsigned)atoi(e) :
+						 plat_cpu_count();
+
+		n = c > 32 ? 32 : c ? c : 1;
 	}
-	return (unsigned)n;
+	return n;
+}
+
+uint32_t k32_cpu_mask(void)
+{
+	return k32_cpus() >= 32 ? 0xFFFFFFFFu : (1u << k32_cpus()) - 1u;
 }
 
 /* GetSystemInfo: a 32-bit process on an x86 machine, as the game was built for */
@@ -101,9 +113,8 @@ static void sh_GetSystemInfo(Guest *g)
 	wr32(p + 4, 4096); /* dwPageSize */
 	wr32(p + 8, 0x00010000u); /* lpMinimumApplicationAddress */
 	wr32(p + 12, 0x7FFEFFFFu); /* lpMaximumApplicationAddress */
-	unsigned cpus = k32_cpus() ? k32_cpus() : 2;
-	wr32(p + 16, (1u << cpus) - 1u); /* dwActiveProcessorMask */
-	wr32(p + 20, cpus); /* dwNumberOfProcessors */
+	wr32(p + 16, k32_cpu_mask()); /* dwActiveProcessorMask */
+	wr32(p + 20, k32_cpus()); /* dwNumberOfProcessors */
 	wr32(p + 24, 586); /* dwProcessorType: PROCESSOR_INTEL_PENTIUM */
 	wr32(p + 28, 0x10000); /* dwAllocationGranularity */
 	wr16(p + 32, 6); /* wProcessorLevel */
