@@ -184,12 +184,18 @@ def main():
     ap.add_argument('--game', default=DEFAULT_GAME, help='the FINAL FANTASY XIV folder')
     ap.add_argument('--tick', type=lambda s: int(s, 0), default=xiv_args.DEFAULT_TICK)
     ap.add_argument('--print', action='store_true', help='print the session id and argument; do not start the game')
+    ap.add_argument('--retail', action='store_true',
+                    help='start the retail ffxivgame.exe instead (Windows; '
+                    'the game folder needs RetailRedirect)')
     ap.add_argument('rest', nargs='*')
     a = ap.parse_args()
     user = a.user or input('Username: ')
     password = os.environ.get('XIV_PASSWORD') or getpass.getpass('Password: ')
     how = sign_in_bahamut if a.bahamut else sign_in_meteor if a.meteor else sign_in_kodama if a.kodama else sign_in
     session = how(a.server, user, password, a.signup)
+    if a.retail:
+        start_retail(a.game, session)
+        return
     arg = xiv_args.build(session, a.tick)
     print('signed in as %s (session %s...)' % (user, session[:8]))
     if a.print:
@@ -206,6 +212,16 @@ def main():
         boot += '.exe'
         sys.exit(subprocess.call([boot, exe, a.game] + a.rest, env=env))
     os.execve(boot, ['xivboot', exe, a.game] + a.rest, env)
+
+
+def start_retail(game, session):
+    """Starts the real game, keyed to this PC's tick count, and returns."""
+    import ctypes
+    tick = ctypes.windll.kernel32.GetTickCount64() & 0xFFFFFFFF
+    arg = xiv_args.build(session, tick)
+    exe = os.path.join(game, 'ffxivgame.exe')
+    subprocess.Popen([exe, arg], cwd=game)
+    print('started', exe)
 
 
 if __name__ == '__main__':
