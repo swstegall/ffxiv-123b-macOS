@@ -36,6 +36,8 @@ static const char *const kNoLock[] = {
 	"timeGetTime", "QueryPerformanceCounter", "QueryPerformanceFrequency",
 	"GetTickCount", "GetSystemTimeAsFileTime", "SwitchToThread", "Sleep",
 	"D3DPERF_BeginEvent", "D3DPERF_EndEvent",
+	/* the guest heap locks itself (gwin.c) */
+	"HeapAlloc", "HeapFree", "HeapReAlloc", "HeapSize",
 	/* kernel objects: kobj.c locks itself, and lets go of the guest lock only if held */
 	"WaitForSingleObject", "WaitForMultipleObjects", "SetEvent",
 	"ResetEvent", "ReleaseSemaphore", "ReleaseMutex",

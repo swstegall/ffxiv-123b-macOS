@@ -209,6 +209,24 @@ static const uint32_t CLASS_SIZE[] = {
 
 static uint32_t g_free[CLASSES], g_bump[CLASSES], g_bump_end[CLASSES];
 
+/*
+ * HeapAlloc and HeapFree run without the guest lock (thunk.c kNoLock): the
+ * game calls them thousands of times a frame from every thread. This lock
+ * guards the free lists and runs. Holds are a few loads and stores.
+ */
+static volatile uint32_t g_heap_lock;
+
+static void heap_lock(void)
+{
+	while (plat_atomic_cas32(&g_heap_lock, 0, 1) != 0)
+		plat_yield();
+}
+
+static void heap_unlock(void)
+{
+	plat_atomic_cas32(&g_heap_lock, 1, 0);
+}
+
 static unsigned class_for(uint32_t total)
 {
 	for (unsigned c = 0; c < CLASSES; ++c)
@@ -228,19 +246,25 @@ uint32_t gheap_alloc(uint32_t size, int zero)
 		h = gwin_alloc((uint32_t)total);
 		if (!h)
 			return 0;
-	} else if (g_free[c]) {
-		h = g_free[c];
-		g_free[c] = rd32(h + 8);
 	} else {
-		if (g_bump[c] + CLASS_SIZE[c] > g_bump_end[c]) {
-			uint32_t run = gwin_alloc(RUN);
-			if (!run)
-				return 0;
-			g_bump[c] = run;
-			g_bump_end[c] = run + RUN;
+		heap_lock();
+		if (g_free[c]) {
+			h = g_free[c];
+			g_free[c] = rd32(h + 8);
+		} else {
+			if (g_bump[c] + CLASS_SIZE[c] > g_bump_end[c]) {
+				uint32_t run = gwin_alloc(RUN);
+				if (!run) {
+					heap_unlock();
+					return 0;
+				}
+				g_bump[c] = run;
+				g_bump_end[c] = run + RUN;
+			}
+			h = g_bump[c];
+			g_bump[c] += CLASS_SIZE[c];
 		}
-		h = g_bump[c];
-		g_bump[c] += CLASS_SIZE[c];
+		heap_unlock();
 	}
 	wr32(h, size);
 	wr32(h + 4, TAG | c);
@@ -265,8 +289,10 @@ void gheap_free(uint32_t p)
 	if (c == CLASS_LARGE)
 		gwin_release(h);
 	else {
+		heap_lock();
 		wr32(h + 8, g_free[c]);
 		g_free[c] = h;
+		heap_unlock();
 	}
 }
 
