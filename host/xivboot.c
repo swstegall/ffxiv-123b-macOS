@@ -427,8 +427,9 @@ int main(int argc, char **argv)
 	/*
 	 * The render loop's frame rate target (frame_rate_target in the apply
 	 * overlay): 60, or XIV_FPSCAP=<fps>, where 0 uncaps. The logic loop
-	 * (worker_tick_period) runs at XIV_TICKHZ, default 30. It also
-	 * advances the interface's animations.
+	 * (worker_tick_period) runs at XIV_TICKHZ: the frame rate on
+	 * desktops, 30 on phones. It also advances the interface's
+	 * animations.
 	 */
 	{
 		const char *cap = getenv("XIV_FPSCAP");
@@ -456,13 +457,19 @@ int main(int argc, char **argv)
 		 */
 		k32_skip_sleep_at(0x4E8F72);
 		/*
-		 * The logic loop runs at the game's own 30 Hz (XIV_TICKHZ). At
-		 * 60 the menus miss pad presses: a press is a change between
-		 * two polls, and the menus read every other poll. Only a held
-		 * D-pad's repeats get through. Keyboard presses are never lost.
+		 * The logic loop's rate (XIV_TICKHZ). It polls the keyboard
+		 * and mouse, so on desktops it runs at the frame rate: at 30
+		 * Hz input lags and the interface judders. Phones and tablets
+		 * run it at 30, the game's own rate: faster, the menus miss
+		 * pad presses (they read every other poll).
 		 */
 		const char *hz = getenv("XIV_TICKHZ");
+#if (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__ANDROID__)
 		int tick = hz && atoi(hz) > 0 ? atoi(hz) : 30;
+#else
+		int tick = hz && atoi(hz) > 0 ? atoi(hz) :
+						(fps > 0 ? fps : 120);
+#endif
 		wr32(0x137DF04,
 		     1000000u / (uint32_t)(tick > 1000 ? 1000 : tick));
 		/*
